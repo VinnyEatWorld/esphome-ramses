@@ -36,6 +36,20 @@ bool RamsesFrameHandler::init(uart_port_t uart_num, gpio_num_t gdo0_pin,
   this->gdo2_pin_ = gdo2_pin;
   this->cc1101_ = cc1101;
 
+  // GDO0 is monitored as a GPIO input for the CC1101 TX FIFO threshold.
+  // Resetting the pin removes any stale UART TX matrix routing from older
+  // configurations before we install UART RX on GDO2 only.
+  esp_err_t ret = gpio_reset_pin(this->gdo0_pin_);
+  if (ret != ESP_OK) {
+    ESP_LOGE(TAG, "gpio_reset_pin(GDO0) failed: %d", ret);
+    return false;
+  }
+  ret = gpio_set_direction(this->gdo0_pin_, GPIO_MODE_INPUT);
+  if (ret != ESP_OK) {
+    ESP_LOGE(TAG, "gpio_set_direction(GDO0 input) failed: %d", ret);
+    return false;
+  }
+
   uart_config_t uart_config = {
       .baud_rate = 38400,
       .data_bits = UART_DATA_8_BITS,
@@ -46,15 +60,15 @@ bool RamsesFrameHandler::init(uart_port_t uart_num, gpio_num_t gdo0_pin,
       .source_clk = UART_SCLK_DEFAULT,
   };
 
-  esp_err_t ret = uart_param_config(this->uart_num_, &uart_config);
+  ret = uart_param_config(this->uart_num_, &uart_config);
   if (ret != ESP_OK) {
     ESP_LOGE(TAG, "uart_param_config failed: %d", ret);
     return false;
   }
 
-  // Set UART pins: TX = gdo0_pin_ (CC1101 TX In), RX = gdo2_pin_ (CC1101 RX
-  // Out)
-  ret = uart_set_pin(this->uart_num_, this->gdo0_pin_, this->gdo2_pin_,
+  // GDO0 is not connected to UART TX. UART RX receives the demodulated
+  // bitstream from GDO2; GDO0 remains a GPIO input for TX FIFO thresholding.
+  ret = uart_set_pin(this->uart_num_, UART_PIN_NO_CHANGE, this->gdo2_pin_,
                      UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
   if (ret != ESP_OK) {
     ESP_LOGE(TAG, "uart_set_pin failed: %d", ret);
@@ -71,7 +85,8 @@ bool RamsesFrameHandler::init(uart_port_t uart_num, gpio_num_t gdo0_pin,
   uart_set_rx_timeout(this->uart_num_, 2);
 
   this->rx_enable();
-  ESP_LOGI(TAG, "UART%d initialized: RX=GPIO%d (GDO2), TX=GPIO%d (GDO0)",
+  ESP_LOGI(TAG,
+           "UART%d initialized: RX=GPIO%d (GDO2); GDO0=GPIO%d input (TX FIFO threshold)",
            this->uart_num_, this->gdo2_pin_, this->gdo0_pin_);
   return true;
 }

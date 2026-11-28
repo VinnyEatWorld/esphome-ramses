@@ -289,7 +289,8 @@ void RamsesESPComponent::process_tx_queue() {
 
       // Preload most of the 64-byte TX FIFO before starting the carrier. This
       // prevents an immediate FIFO underflow between STX and the first SPI
-      // write; longer frames are streamed while the radio drains the FIFO.
+      // write. For longer frames, GDO0 signals when the FIFO falls below its
+      // threshold and needs more data; SPI status remains an additional guard.
       constexpr size_t TX_FIFO_PRELOAD_SIZE = 60;
       const size_t preload = std::min(raw_frame.size(), TX_FIFO_PRELOAD_SIZE);
       if (preload > 0)
@@ -316,17 +317,24 @@ void RamsesESPComponent::process_tx_queue() {
       bool tx_fifo_underflow = false;
       while (sent < raw_frame.size() &&
              (millis() - tx_start_ms < tx_timeout_ms)) {
+        // Continue checking the SPI status on every pass for an underflow,
+        // even while GDO0 says the FIFO still has data above its threshold.
         const uint8_t status = this->cc1101_.strobe(CC_SNOP);
         const uint8_t state = CC_STATE(status);
         if (state == CC_STATE_TX_UNDERFLOW) {
           tx_fifo_underflow = true;
           break;
         }
-        if ((status & CC_FIFO_MASK) == 0) {
+
+        // IOCFG0=0x03 asserts the FIFO-low indication. Refill only after that
+        // threshold is reached, and retain the SPI-reported FIFO space check
+        // as a second guard before each write.
+        if (gpio_get_level(this->gdo0_pin_) == 0 &&
+            (status & CC_FIFO_MASK) != 0) {
+          this->cc1101_.write_fifo(raw_frame[sent++]);
+        } else {
           vTaskDelay(pdMS_TO_TICKS(1));
-          continue;
         }
-        this->cc1101_.write_fifo(raw_frame[sent++]);
       }
 
       if (sent != raw_frame.size()) {
@@ -381,7 +389,8 @@ void RamsesESPComponent::process_tx_queue() {
 void RamsesESPComponent::dump_config() {
   ESP_LOGCONFIG(TAG, "RAMSES ESP Transceiver & Gateway:");
   ESP_LOGCONFIG(TAG, "  CC1101 SPI: ESPHome shared bus, mode 0, MSB first, 1 MHz");
-  ESP_LOGCONFIG(TAG, "  GDO0 Pin (CC1101 TX): GPIO%d", this->gdo0_pin_);
+  ESP_LOGCONFIG(TAG, "  GDO0 Pin (TX FIFO threshold input): GPIO%d",
+                this->gdo0_pin_);
   if (this->gdo2_pin_ != GPIO_NUM_NC) {
     ESP_LOGCONFIG(TAG, "  GDO2 Pin (CC1101 RX): GPIO%d", this->gdo2_pin_);
   }

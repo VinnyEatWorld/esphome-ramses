@@ -32,7 +32,7 @@ CONF_COMMAND = "command"
 CONFIG_SCHEMA = cv.Schema(
     {
         cv.GenerateID(): cv.declare_id(RamsesESPComponent),
-        cv.Required(CONF_GDO0_PIN): pins.gpio_output_pin_schema,
+        cv.Required(CONF_GDO0_PIN): pins.gpio_input_pin_schema,
         cv.Optional(CONF_GDO2_PIN): pins.gpio_input_pin_schema,
         cv.Optional(CONF_UART_NUM, default=1): cv.int_range(min=0, max=2),
         cv.Optional(CONF_PORT, default=6638): cv.port,

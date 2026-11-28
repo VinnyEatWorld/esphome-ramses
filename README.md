@@ -337,7 +337,7 @@ For full multi-device setups, inspect [`esp32-c6-ramses-devices.yaml`](esp32-c6-
 
 ## Hardware & Pinout
 
-The CC1101 connects via SPI (for register configuration and transmit control) and routes its `GDO2` pin to an ESP32 hardware UART RX pin (for continuous demodulated bitstream reception), and `GDO0` for transmission.
+The CC1101 connects via SPI (for register configuration and transmit control). `GDO2` connects to an ESP32 hardware UART RX pin for continuous demodulated bitstream reception. `GDO0` connects to a GPIO input and signals when the TX FIFO falls below its refill threshold; it is not connected to UART TX.
 
 ### Typical ESP32-C6 Pinout
 | CC1101 Pin | ESP32-C6 Pin | Function |
@@ -346,7 +346,7 @@ The CC1101 connects via SPI (for register configuration and transmit control) an
 | **SCK (CLK)** | `GPIO 6` | SPI Clock |
 | **MOSI (SI)** | `GPIO 7` | SPI MOSI |
 | **MISO (SO)** | `GPIO 2` | SPI MISO |
-| **GDO0** | `GPIO 15` | CC1101 GDO0 (TX Packet Data) |
+| **GDO0** | `GPIO 15` | CC1101 GDO0 (TX FIFO threshold input) |
 | **GDO2** | `GPIO 14` | CC1101 GDO2 (Demodulated RX Bitstream to UART RX) |
 
 *(Pins are fully configurable to match your hardware layout).*
@@ -465,7 +465,7 @@ See [`esp32-c6-ramses-mqtt.yaml`](esp32-c6-ramses-mqtt.yaml) for a complete MQTT
 |---|---|---|---|
 | **`spi_id`** | Optional, ID | First configured SPI bus | ESPHome SPI bus used by the CC1101; set explicitly when the bus is shared. |
 | **`cs_pin`** | **Required**, Pin | — | SPI chip-select pin for the CC1101. Configure SCK/MOSI/MISO on the top-level `spi:` bus. |
-| **`gdo0_pin`** | **Required**, Pin | — | CC1101 GDO0 pin for packet TX. |
+| **`gdo0_pin`** | **Required**, Input Pin | — | CC1101 GDO0 pin monitored as a GPIO input for TX FIFO threshold-based refill. |
 | **`gdo2_pin`** | **Required**, Pin | — | CC1101 GDO2 pin connected to ESP32 UART RX for continuous bitstream reception. |
 | **`uart_num`** | Optional, Integer | `1` | ESP32 hardware UART peripheral number (0–2). |
 | **`port`** | Optional, Integer | `6638` | TCP port for the HGI80 ASCII stream server (used by `ramses_cc`). |
