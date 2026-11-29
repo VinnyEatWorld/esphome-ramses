@@ -35,14 +35,12 @@ public:
   uint8_t write_reg(uint8_t addr, uint8_t val);
   uint8_t strobe(uint8_t cmd);
   uint8_t write_fifo(uint8_t b);
-  void write_fifo_burst(const uint8_t *data, size_t len);
+  bool write_fifo_burst(const uint8_t *data, size_t len);
 
   bool enter_idle_mode();
   bool enter_rx_mode();
-  bool prepare_tx_mode();
+  bool prepare_tx_mode(size_t packet_length);
   bool start_tx_mode();
-  bool enter_tx_mode();
-  void fifo_end();
   int8_t read_rssi();
 
   bool apply_ramses_config();

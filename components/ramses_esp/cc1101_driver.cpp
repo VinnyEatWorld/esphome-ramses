@@ -18,13 +18,13 @@ namespace ramses_esp {
 static const uint8_t CC_RAMSES_CFG[CC_PARAM_MAX] = {
     0x0D, // CC_IOCFG2   GDO2- RX data
     0x2E, // CC_IOCFG1   GDO1- not used
-    0x2E, // CC_IOCFG0   GDO0- TX data
+    0x2E, // CC_IOCFG0   GDO0 high impedance outside TX FIFO monitoring
     0x07, // CC_FIFOTHR  default
     0xD3, // CC_SYNC1    default
     0x91, // CC_SYNC0    default
     0x3D, // CC_PKTLEN   default
     0x04, // CC_PKTCTRL1 default
-    0x31, // CC_PKTCTRL0 Asynchronous Serial, TX on GDO0, RX on GDOx
+    0x31, // CC_PKTCTRL0 RX profile default; mode is overridden for RX and TX
     0x00, // CC_ADDR     default
     0x00, // CC_CHANNR   default
     0x0F, // CC_FSCTRL1  default
@@ -162,14 +162,19 @@ uint8_t CC1101Driver::write_fifo(uint8_t b) {
   return res & 0x0F;
 }
 
-void CC1101Driver::write_fifo_burst(const uint8_t *data, size_t len) {
+bool CC1101Driver::write_fifo_burst(const uint8_t *data, size_t len) {
   if (len == 0)
-    return;
+    return true;
+  if (data == nullptr || len > 64 || this->transport_ == nullptr) {
+    ESP_LOGE(TAG, "Refusing unsafe CC1101 TX FIFO burst (%u bytes)",
+             static_cast<unsigned>(len));
+    return false;
+  }
   std::vector<uint8_t> buf(len + 1);
   buf[0] = CC_FIFO | CC_BURST;
   memcpy(buf.data() + 1, data, len);
   std::vector<uint8_t> rx(buf.size(), 0);
-  this->spi_write_bytes(rx.data(), buf.data(), buf.size());
+  return this->spi_write_bytes(rx.data(), buf.data(), buf.size());
 }
 
 bool CC1101Driver::enter_idle_mode() {
@@ -204,14 +209,25 @@ bool CC1101Driver::enter_rx_mode() {
   return false;
 }
 
-bool CC1101Driver::prepare_tx_mode() {
+bool CC1101Driver::prepare_tx_mode(size_t packet_length) {
+  if (packet_length == 0 || packet_length > 0xFF) {
+    ESP_LOGE(TAG, "Invalid RAMSES TX packet length: %u",
+             static_cast<unsigned>(packet_length));
+    return false;
+  }
   if (!this->enter_idle_mode())
     return false;
 
-  // RAMSES uses an explicitly encoded byte stream. Use the CC1101 FIFO path
-  // for TX (PKT_FORMAT=normal, infinite length), while RX remains asynchronous.
-  this->write_reg(CC_PKTCTRL0, 0x02);
-  this->write_reg(CC_IOCFG0, 0x03); // TX FIFO low threshold
+  // RAMSES bytes (including preamble, sync, Manchester encoding, and trailer)
+  // are already built by RamsesMessage::to_raw_frame(). Fixed-length packet
+  // mode sends exactly those FIFO bytes and then follows TXOFF_MODE, avoiding
+  // the expected TXFIFO_UNDERFLOW that infinite-length mode reports at end.
+  this->write_reg(CC_PKTLEN, static_cast<uint8_t>(packet_length));
+  this->write_reg(CC_PKTCTRL0, 0x00); // Normal packet format, fixed length, no CRC
+  // Follow IMMRMKW: GDO0=0x03 asserts when the TX FIFO is full and deasserts
+  // after it drains below FIFOTHR. With FIFOTHR=0x0B this is a 17-byte low
+  // watermark; refill while low until the FIFO becomes full again.
+  this->write_reg(CC_IOCFG0, 0x03);
   this->strobe(CC_SFTX);
   return true;
 }
@@ -228,14 +244,6 @@ bool CC1101Driver::start_tx_mode() {
   ESP_LOGE(TAG, "CC1101 did not enter TX within %u ms",
            static_cast<unsigned>(CC1101_STATE_TIMEOUT_MS));
   return false;
-}
-
-bool CC1101Driver::enter_tx_mode() {
-  return this->prepare_tx_mode() && this->start_tx_mode();
-}
-
-void CC1101Driver::fifo_end() {
-  this->write_reg(CC_IOCFG0, 0x05); // Rising edge, TX Fifo empty
 }
 
 int8_t CC1101Driver::read_rssi() {
