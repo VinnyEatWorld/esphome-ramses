@@ -415,9 +415,10 @@ void RamsesESPComponent::process_tx_queue() {
   }
 
   // Use the upstream primed-FIFO strategy and bounded refill blocks. The
-  // status nibble saturates at 15 free bytes; four-byte refills match upstream.
+  // status nibble saturates at 15 free bytes, so a 12-byte write remains safe
+  // even when the reported value is saturated and reduces SPI turnaround cost.
   constexpr size_t TX_FIFO_PRELOAD_SIZE = 64;
-  constexpr size_t TX_FIFO_REFILL_CHUNK_SIZE = 4;
+  constexpr size_t TX_FIFO_REFILL_CHUNK_SIZE = 12;
   const size_t preload = std::min(tx_stream.size(), TX_FIFO_PRELOAD_SIZE);
   if (!this->cc1101_.write_fifo_burst(tx_stream.data(), preload)) {
     ESP_LOGE(TAG, "Failed to preload CC1101 TX FIFO");
