@@ -468,8 +468,11 @@ void RamsesESPComponent::process_tx_queue() {
       break;
     }
 
+    // start_tx_mode() has already confirmed that SNOP reported TX. This state
+    // is the compact chip-status encoding from CC_STATE(), not MARCSTATE's
+    // register encoding (IDLE=0x00, RX=0x10 here).
     if (sent == tx_stream.size() &&
-        (state == RAMSES_MARCSTATE_IDLE || state == RAMSES_MARCSTATE_RX)) {
+        (state == CC_STATE_IDLE || state == CC_STATE_RX)) {
       tx_complete = true;
       break;
     }
@@ -498,7 +501,7 @@ void RamsesESPComponent::process_tx_queue() {
 
   if (!tx_complete) {
     ESP_LOGE(TAG,
-             "CC1101 TX stalled/incomplete: submitted=%u/%u GDO0=%d status=0x%02X state=0x%02X%s%s",
+             "CC1101 TX stalled/incomplete: submitted=%u/%u GDO0=%d status=0x%02X status_state=0x%02X%s%s",
              static_cast<unsigned>(sent),
              static_cast<unsigned>(tx_stream.size()),
              gpio_get_level(this->gdo0_pin_), last_status, CC_STATE(last_status),
