@@ -13,6 +13,7 @@
 
 static const char *const TAG = "ramses_esp";
 static const char *const CC1101_DIAG_TAG = "cc1101";
+static constexpr char RAMSES_ESP_COMPONENT_VERSION[] = "0.1.0";
 static constexpr uint8_t RAMSES_MARCSTATE_IDLE = 0x01;
 static constexpr uint8_t RAMSES_MARCSTATE_RX = 0x0D;
 static constexpr uint8_t RAMSES_MARCSTATE_MASK = 0x1F;
@@ -75,6 +76,8 @@ namespace esphome {
 namespace ramses_esp {
 
 void RamsesESPComponent::setup() {
+  ESP_LOGI(TAG, "RAMSES ESP component version %s",
+           RAMSES_ESP_COMPONENT_VERSION);
   ESP_LOGCONFIG(TAG, "Setting up RAMSES ESP component...");
 
   this->radio_mutex_ = xSemaphoreCreateMutex();
