@@ -49,6 +49,8 @@ bool RamsesFrameHandler::init(uart_port_t uart_num, gpio_num_t gdo0_pin,
     ESP_LOGE(TAG, "gpio_set_direction(GDO0 input) failed: %d", ret);
     return false;
   }
+  gpio_pulldown_en(this->gdo0_pin_);
+  gpio_pullup_dis(this->gdo0_pin_);
 
   uart_config_t uart_config = {
       .baud_rate = 38400,

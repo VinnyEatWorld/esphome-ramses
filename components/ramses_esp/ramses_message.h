@@ -89,6 +89,9 @@ struct RamsesMessage {
   uint8_t calculate_checksum() const;
   std::string to_hgi80() const;
   bool from_hgi80(const std::string &line);
+  // Returns the complete CC1101 FIFO stream, including the upstream UART
+  // framing and TX priming bytes, ready for fixed-length packet transmission.
+  std::vector<uint8_t> to_tx_fifo_stream() const;
   std::vector<uint8_t> to_raw_frame() const;
 
   static RamsesMessageBuilder builder(RamsesMsgType type = RAMSES_MSG_I);

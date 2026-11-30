@@ -76,6 +76,7 @@ protected:
   void handle_tcp_clients();
   void broadcast_hgi80(const std::string &hgi80);
   void process_tx_queue();
+  void log_cc1101_diagnostics();
 
   static void radio_task_trampoline(void *arg);
   void radio_task();
@@ -97,6 +98,8 @@ protected:
   std::vector<int> client_fds_;
 
   bool paused_{false};
+  bool cc1101_initialized_{false};
+  uint32_t last_cc1101_diagnostics_ms_{0};
 
   std::vector<std::function<void(const std::string &)>> on_message_callbacks_;
   std::vector<std::function<void(const RamsesMessage &)>>

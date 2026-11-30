@@ -41,6 +41,7 @@ public:
   bool enter_rx_mode();
   bool prepare_tx_mode(size_t packet_length);
   bool start_tx_mode();
+  bool recover_tx_fifo();
   int8_t read_rssi();
 
   bool apply_ramses_config();

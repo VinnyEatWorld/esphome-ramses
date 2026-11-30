@@ -141,6 +141,102 @@ uint8_t RamsesMessage::calculate_checksum() const {
   return static_cast<uint8_t>(256 - (sum & 0xFF));
 }
 
+namespace {
+
+// Port of IMMRMKW/frame.c's tx_byte() shift-register packing. Each RAMSES
+// octet is bit-reversed and surrounded by the same two serial framing bits;
+// four input octets become five bytes in the CC1101 TX FIFO.
+class RamsesTxStreamEncoder {
+ public:
+  void encode(uint8_t byte) {
+    this->tx_.bytes.bits = this->reverse_bits(byte);
+    switch (this->tx_bits_) {
+    case 0:
+      this->insert_ps();
+      this->send(6);
+      this->emit();
+      this->send(2);
+      this->tx_bits_ = 2;
+      break;
+    case 2:
+      this->insert_ps();
+      this->send(4);
+      this->emit();
+      this->send(4);
+      this->tx_bits_ = 4;
+      break;
+    case 4:
+      this->insert_ps();
+      this->send(2);
+      this->emit();
+      this->send(6);
+      [[fallthrough]];
+    case 6:
+      this->insert_ps();
+      this->emit();
+      this->tx_bits_ = 8;
+      break;
+    case 8:
+      this->send(8);
+      this->emit();
+      this->tx_bits_ = 0;
+      break;
+    }
+  }
+
+  std::vector<uint8_t> finish() {
+    if (this->tx_bits_ != 0) {
+      this->send(8 - this->tx_bits_);
+      this->emit();
+    }
+    // Match upstream tx_flush(): leave the modulator in the SPACE condition.
+    this->tx_.bytes.data = 0xFF;
+    this->emit();
+    return this->output_;
+  }
+
+ private:
+  union ShiftRegister {
+    uint16_t reg;
+    struct {
+      uint8_t bits;
+      uint8_t data;
+    } bytes;
+  } tx_{};
+  uint8_t tx_bits_{0};
+  std::vector<uint8_t> output_;
+
+  static uint8_t reverse_bits(uint8_t value) {
+    value = static_cast<uint8_t>(((value & 0x55) << 1) | ((value >> 1) & 0x55));
+    value = static_cast<uint8_t>(((value & 0x33) << 2) | ((value >> 2) & 0x33));
+    return static_cast<uint8_t>((value << 4) | (value >> 4));
+  }
+  void insert_ps() {
+    this->tx_.bytes.data <<= 1;
+    this->tx_.bytes.data |= 0x01;
+    this->tx_.bytes.data <<= 1;
+  }
+  void send(uint8_t count) { this->tx_.reg <<= count; }
+  void emit() { this->output_.push_back(this->tx_.bytes.data); }
+};
+
+} // namespace
+
+std::vector<uint8_t> RamsesMessage::to_tx_fifo_stream() const {
+  const std::vector<uint8_t> frame = this->to_raw_frame();
+  RamsesTxStreamEncoder encoder;
+  std::vector<uint8_t> stream;
+  stream.reserve(4 + frame.size() * 5 / 4 + 3);
+
+  // IMMRMKW's TX priming sequence: start byte followed by UART BREAK.
+  stream.insert(stream.end(), {0x00, 0xFF, 0x00, 0x00});
+  for (const uint8_t byte : frame)
+    encoder.encode(byte);
+  const std::vector<uint8_t> encoded = encoder.finish();
+  stream.insert(stream.end(), encoded.begin(), encoded.end());
+  return stream;
+}
+
 bool RamsesMessage::is_valid() const {
   if (this->error != 0)
     return false;
@@ -347,8 +443,8 @@ bool RamsesMessage::from_hgi80(const std::string &line) {
 
 std::vector<uint8_t> RamsesMessage::to_raw_frame() const {
   std::vector<uint8_t> frame;
-  // Preamble training sequence
-  for (int i = 0; i < 20; i++) {
+  // Match IMMRMKW's five-octet preamble before the sync and RAMSES header.
+  for (int i = 0; i < 5; i++) {
     frame.push_back(0x55);
   }
   // Sync bytes

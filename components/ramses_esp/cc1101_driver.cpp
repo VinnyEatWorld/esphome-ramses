@@ -246,6 +246,35 @@ bool CC1101Driver::start_tx_mode() {
   return false;
 }
 
+bool CC1101Driver::recover_tx_fifo() {
+  const uint8_t state = CC_STATE(this->strobe(CC_SNOP));
+  if (state == CC_STATE_TX_UNDERFLOW) {
+    // TI specifies SFTX as the transition out of TXFIFO_UNDERFLOW.
+    this->strobe(CC_SFTX);
+  } else {
+    this->strobe(CC_SIDLE);
+    const uint32_t started = millis();
+    while ((millis() - started) < CC1101_STATE_TIMEOUT_MS &&
+           CC_STATE(this->strobe(CC_SNOP)) != CC_STATE_IDLE) {
+      delay(1);
+    }
+    if (CC_STATE(this->strobe(CC_SNOP)) != CC_STATE_IDLE) {
+      ESP_LOGE(TAG, "CC1101 did not enter IDLE during TX recovery");
+      return false;
+    }
+    this->strobe(CC_SFTX);
+  }
+
+  const uint32_t started = millis();
+  while ((millis() - started) < CC1101_STATE_TIMEOUT_MS) {
+    if (CC_STATE(this->strobe(CC_SNOP)) == CC_STATE_IDLE)
+      return true;
+    delay(1);
+  }
+  ESP_LOGE(TAG, "CC1101 TX FIFO recovery timed out");
+  return false;
+}
+
 int8_t CC1101Driver::read_rssi() {
   int8_t rssi = static_cast<int8_t>(this->read_reg(CC_RSSI));
   return static_cast<int8_t>(rssi / 2 - 74);

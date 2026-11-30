@@ -12,9 +12,64 @@
 #include <unistd.h>
 
 static const char *const TAG = "ramses_esp";
+static const char *const CC1101_DIAG_TAG = "cc1101";
 static constexpr uint8_t RAMSES_MARCSTATE_IDLE = 0x01;
 static constexpr uint8_t RAMSES_MARCSTATE_RX = 0x0D;
 static constexpr uint8_t RAMSES_MARCSTATE_MASK = 0x1F;
+static constexpr uint32_t CC1101_DIAGNOSTICS_INTERVAL_MS = 5000;
+
+static const char *cc1101_marcstate_name(uint8_t state) {
+  switch (state & RAMSES_MARCSTATE_MASK) {
+  case 0x00:
+    return "SLEEP";
+  case 0x01:
+    return "IDLE";
+  case 0x02:
+    return "XOFF";
+  case 0x03:
+    return "VCOON_MC";
+  case 0x04:
+    return "REGON_MC";
+  case 0x05:
+    return "MANCAL";
+  case 0x06:
+    return "VCOON";
+  case 0x07:
+    return "REGON";
+  case 0x08:
+    return "STARTCAL";
+  case 0x09:
+    return "BWBOOST";
+  case 0x0A:
+    return "FS_LOCK";
+  case 0x0B:
+    return "IFADCON";
+  case 0x0C:
+    return "ENDCAL";
+  case 0x0D:
+    return "RX";
+  case 0x0E:
+    return "RX_END";
+  case 0x0F:
+    return "RX_RST";
+  case 0x10:
+    return "TXRX_SWITCH";
+  case 0x11:
+    return "RXFIFO_OVERFLOW";
+  case 0x12:
+    return "FSTXON";
+  case 0x13:
+    return "TX";
+  case 0x14:
+    return "TX_END";
+  case 0x15:
+    return "RXTX_SWITCH";
+  case 0x16:
+    return "TXFIFO_UNDERFLOW";
+  default:
+    return "UNKNOWN";
+  }
+}
 
 namespace esphome {
 namespace ramses_esp {
@@ -34,6 +89,7 @@ void RamsesESPComponent::setup() {
     this->mark_failed();
     return;
   }
+  this->cc1101_initialized_ = true;
 
   if (!this->frame_handler_.init(this->uart_num_, this->gdo0_pin_,
                                  this->gdo2_pin_, &this->cc1101_)) {
@@ -168,10 +224,50 @@ void RamsesESPComponent::loop() {
   // 2. Accept and manage TCP clients
   this->handle_tcp_clients();
 
+  // Keep diagnostics in the ESPHome loop, with radio access arbitrated by the
+  // same mutex as the RX worker and TX path.
+  this->log_cc1101_diagnostics();
+
   // 3. Process outbound RAMSES messages
   if (!this->paused_) {
     this->process_tx_queue();
   }
+}
+
+void RamsesESPComponent::log_cc1101_diagnostics() {
+  if (!this->cc1101_initialized_ || this->radio_mutex_ == nullptr)
+    return;
+
+  const uint32_t now_ms = millis();
+  if (now_ms - this->last_cc1101_diagnostics_ms_ <
+      CC1101_DIAGNOSTICS_INTERVAL_MS)
+    return;
+
+  // Do not wait behind radio work. A missed diagnostics interval is harmless;
+  // retry on a subsequent loop iteration instead of delaying ESPHome or TX.
+  if (xSemaphoreTake(this->radio_mutex_, 0) != pdTRUE)
+    return;
+
+  const uint8_t marcstate =
+      this->cc1101_.read_reg(CC_MARCSTATE) & RAMSES_MARCSTATE_MASK;
+  const uint8_t rxbytes = this->cc1101_.read_reg(CC_RXBYTES);
+  const uint8_t txbytes = this->cc1101_.read_reg(CC_TXBYTES);
+  const uint8_t iocfg2 = this->cc1101_.read_reg(CC_IOCFG2);
+  const int gdo2_level = this->gdo2_pin_ == GPIO_NUM_NC
+                             ? -1
+                             : gpio_get_level(this->gdo2_pin_);
+  const int gdo0_level = this->gdo0_pin_ == GPIO_NUM_NC
+                             ? -1
+                             : gpio_get_level(this->gdo0_pin_);
+
+  ESP_LOGI(CC1101_DIAG_TAG,
+           "MARCSTATE=0x%02X (%s), RXBYTES=%u overflow=%u, TXBYTES=%u underflow=%u, IOCFG2=0x%02X, GDO2=%d, GDO0=%d",
+           marcstate, cc1101_marcstate_name(marcstate), rxbytes & 0x7F,
+           (rxbytes & 0x80) != 0, txbytes & 0x7F, (txbytes & 0x80) != 0,
+           iocfg2, gdo2_level, gdo0_level);
+
+  this->last_cc1101_diagnostics_ms_ = now_ms;
+  xSemaphoreGive(this->radio_mutex_);
 }
 
 bool RamsesESPComponent::send_message(const RamsesMessage &msg) {
@@ -251,195 +347,195 @@ bool RamsesESPComponent::send_hgi80_command(const std::string &cmd) {
 }
 
 void RamsesESPComponent::process_tx_queue() {
-  if (this->tx_msg_queue_ == nullptr)
+  if (this->tx_msg_queue_ == nullptr ||
+      uxQueueMessagesWaiting(this->tx_msg_queue_) == 0)
     return;
 
-  // Enforce CSMA/CD quiet window: wait at least 250ms after receiving an RF
-  // packet before transmitting to avoid stepping on reply frames from
-  // destination devices
+  // Keep the 250 ms quiet window, but check again after obtaining the radio.
   uint32_t now_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000ULL);
   if (now_ms - this->frame_handler_.get_last_rx_ms() < 250)
     return;
 
+  if (xSemaphoreTake(this->radio_mutex_, pdMS_TO_TICKS(200)) != pdTRUE)
+    return;
+
+  now_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000ULL);
+  if (now_ms - this->frame_handler_.get_last_rx_ms() < 250) {
+    xSemaphoreGive(this->radio_mutex_);
+    return;
+  }
+
+  // Do not dequeue until the mutex is held: a contention timeout must not
+  // silently discard a queued command.
   RamsesMessage tx_msg;
+  if (xQueueReceive(this->tx_msg_queue_, &tx_msg, 0) != pdTRUE) {
+    xSemaphoreGive(this->radio_mutex_);
+    return;
+  }
 
-  if (xQueueReceive(this->tx_msg_queue_, &tx_msg, 0) == pdTRUE) {
-    if (xSemaphoreTake(this->radio_mutex_, pdMS_TO_TICKS(200)) == pdTRUE) {
-      ESP_LOGI(TAG, "Transmitting RAMSES packet: %s",
-               tx_msg.to_hgi80().c_str());
+  ESP_LOGI(TAG, "Transmitting RAMSES packet: %s", tx_msg.to_hgi80().c_str());
+  this->frame_handler_.rx_disable();
+  if (!this->cc1101_.enter_idle_mode()) {
+    if (!this->cc1101_.apply_ramses_config()) {
+      ESP_LOGE(TAG, "Unable to restore CC1101 RX after IDLE transition failure");
+      this->mark_failed();
+    }
+    this->frame_handler_.rx_enable();
+    xSemaphoreGive(this->radio_mutex_);
+    return;
+  }
 
-      this->frame_handler_.rx_disable();
-      if (!this->cc1101_.enter_idle_mode()) {
-        if (!this->cc1101_.apply_ramses_config()) {
-          ESP_LOGE(TAG, "Unable to restore CC1101 RX after IDLE transition failure");
-          this->mark_failed();
-        }
-        this->frame_handler_.rx_enable();
-        xSemaphoreGive(this->radio_mutex_);
-        return;
+  const std::vector<uint8_t> frame_octets = tx_msg.to_raw_frame();
+  const std::vector<uint8_t> tx_stream = tx_msg.to_tx_fifo_stream();
+  if (frame_octets.empty() || tx_stream.empty() || tx_stream.size() > 0xFF) {
+    ESP_LOGE(TAG, "Invalid RAMSES TX frame/stream length: frame=%u FIFO=%u",
+             static_cast<unsigned>(frame_octets.size()),
+             static_cast<unsigned>(tx_stream.size()));
+    if (!this->cc1101_.apply_ramses_config()) {
+      ESP_LOGE(TAG, "Unable to restore CC1101 RX after invalid TX frame");
+      this->mark_failed();
+    }
+    this->frame_handler_.rx_enable();
+    xSemaphoreGive(this->radio_mutex_);
+    return;
+  }
+
+  if (!this->cc1101_.prepare_tx_mode(tx_stream.size())) {
+    ESP_LOGE(TAG, "Unable to prepare CC1101 TX mode");
+    if (!this->cc1101_.apply_ramses_config()) {
+      ESP_LOGE(TAG, "Unable to restore CC1101 RX after TX preparation failure");
+      this->mark_failed();
+    }
+    this->frame_handler_.rx_enable();
+    xSemaphoreGive(this->radio_mutex_);
+    return;
+  }
+
+  // Use the upstream primed-FIFO strategy and bounded refill blocks. The
+  // status nibble saturates at 15 free bytes; four-byte refills match upstream.
+  constexpr size_t TX_FIFO_PRELOAD_SIZE = 64;
+  constexpr size_t TX_FIFO_REFILL_CHUNK_SIZE = 4;
+  const size_t preload = std::min(tx_stream.size(), TX_FIFO_PRELOAD_SIZE);
+  if (!this->cc1101_.write_fifo_burst(tx_stream.data(), preload)) {
+    ESP_LOGE(TAG, "Failed to preload CC1101 TX FIFO");
+    if (!this->cc1101_.apply_ramses_config()) {
+      ESP_LOGE(TAG, "Unable to restore CC1101 RX after FIFO preload failure");
+      this->mark_failed();
+    }
+    this->frame_handler_.rx_enable();
+    xSemaphoreGive(this->radio_mutex_);
+    return;
+  }
+
+  ESP_LOGI(TAG,
+           "CC1101 TX frame octets=%u FIFO stream=%u preload=%u capacity=64",
+           static_cast<unsigned>(frame_octets.size()),
+           static_cast<unsigned>(tx_stream.size()),
+           static_cast<unsigned>(preload));
+
+  if (!this->cc1101_.start_tx_mode()) {
+    ESP_LOGE(TAG, "CC1101 failed to enter TX; recovering FIFO");
+    const bool recovered = this->cc1101_.recover_tx_fifo();
+    const bool rx_restored = this->cc1101_.apply_ramses_config();
+    if (!recovered || !rx_restored) {
+      ESP_LOGE(TAG, "Unable to restore CC1101 RX after TX start failure");
+      this->mark_failed();
+    }
+    this->frame_handler_.rx_enable();
+    xSemaphoreGive(this->radio_mutex_);
+    return;
+  }
+
+  constexpr uint32_t RAMSES_BIT_RATE_BPS = 38383;
+  constexpr uint32_t TX_AIRTIME_GUARD_MS = 20;
+  const uint32_t tx_start_ms = millis();
+  const uint32_t tx_airtime_ms = static_cast<uint32_t>(
+      (tx_stream.size() * 8ULL * 1000ULL + RAMSES_BIT_RATE_BPS - 1) /
+      RAMSES_BIT_RATE_BPS);
+  const uint32_t tx_timeout_ms = tx_airtime_ms + TX_AIRTIME_GUARD_MS;
+  size_t sent = preload;
+  bool tx_fifo_underflow = false;
+  bool tx_fifo_write_failed = false;
+  bool tx_complete = false;
+  uint8_t last_status = 0;
+
+  while (millis() - tx_start_ms < tx_timeout_ms) {
+    const uint8_t status = this->cc1101_.strobe(CC_SNOP);
+    last_status = status;
+    const uint8_t state = CC_STATE(status);
+    if (state == CC_STATE_TX_UNDERFLOW) {
+      tx_fifo_underflow = true;
+      break;
+    }
+
+    if (sent == tx_stream.size() &&
+        (state == RAMSES_MARCSTATE_IDLE || state == RAMSES_MARCSTATE_RX)) {
+      tx_complete = true;
+      break;
+    }
+
+    const int gdo0_level = gpio_get_level(this->gdo0_pin_);
+    const uint8_t reported_free = status & CC_FIFO_MASK;
+    if (sent < tx_stream.size() && gdo0_level == 0 && reported_free != 0) {
+      // GDO0 stays low below the 17-byte threshold, so this level-based refill
+      // does not depend on observing a short edge.
+      const size_t chunk = std::min(
+          {TX_FIFO_REFILL_CHUNK_SIZE, static_cast<size_t>(reported_free),
+           tx_stream.size() - sent});
+      if (!this->cc1101_.write_fifo_burst(tx_stream.data() + sent, chunk)) {
+        tx_fifo_write_failed = true;
+        break;
       }
-
-      std::vector<uint8_t> raw_frame = tx_msg.to_raw_frame();
-      if (raw_frame.empty() || raw_frame.size() > 0xFF) {
-        ESP_LOGE(TAG, "Invalid RAMSES raw frame length: %u",
-                 static_cast<unsigned>(raw_frame.size()));
-        if (!this->cc1101_.apply_ramses_config()) {
-          ESP_LOGE(TAG, "Unable to restore CC1101 RX after invalid TX frame");
-          this->mark_failed();
-        }
-        this->frame_handler_.rx_enable();
-        xSemaphoreGive(this->radio_mutex_);
-        return;
-      }
-
-      if (!this->cc1101_.prepare_tx_mode(raw_frame.size())) {
-        ESP_LOGE(TAG, "Unable to prepare CC1101 TX mode");
-        if (!this->cc1101_.apply_ramses_config()) {
-          ESP_LOGE(TAG, "Unable to restore CC1101 RX after TX preparation failure");
-          this->mark_failed();
-        }
-        this->frame_handler_.rx_enable();
-        xSemaphoreGive(this->radio_mutex_);
-        return;
-      }
-
-      // Match IMMRMKW's FIFO strategy: start with a full FIFO, then use the
-      // GDO0 low watermark to trigger refills until the FIFO becomes full.
-      // The SPI status value is saturating, so cap each burst to 8 bytes.
-      constexpr size_t TX_FIFO_PRELOAD_SIZE = 64;
-      constexpr size_t TX_FIFO_REFILL_CHUNK_SIZE = 8;
-      const size_t preload = std::min(raw_frame.size(), TX_FIFO_PRELOAD_SIZE);
-      if (preload > 0 &&
-          !this->cc1101_.write_fifo_burst(raw_frame.data(), preload)) {
-        ESP_LOGE(TAG, "Failed to preload CC1101 TX FIFO");
-        if (!this->cc1101_.apply_ramses_config()) {
-          ESP_LOGE(TAG, "Unable to restore CC1101 RX after FIFO preload failure");
-          this->mark_failed();
-        }
-        this->frame_handler_.rx_enable();
-        xSemaphoreGive(this->radio_mutex_);
-        return;
-      }
-
-      ESP_LOGI(TAG, "CC1101 TX frame bytes=%u preload=%u FIFO capacity=64",
-               static_cast<unsigned>(raw_frame.size()),
-               static_cast<unsigned>(preload));
-
-      const uint32_t tx_start_ms = millis();
-      if (!this->cc1101_.start_tx_mode()) {
-        if (!this->cc1101_.apply_ramses_config()) {
-          ESP_LOGE(TAG, "Unable to restore CC1101 RX after TX start failure");
-          this->mark_failed();
-        }
-        this->frame_handler_.rx_enable();
-        xSemaphoreGive(this->radio_mutex_);
-        return;
-      }
-
-      constexpr uint32_t RAMSES_BIT_RATE_BPS = 38383;
-      constexpr uint32_t TX_AIRTIME_GUARD_MS = 20;
-      const uint32_t tx_airtime_ms = static_cast<uint32_t>(
-          (raw_frame.size() * 8ULL * 1000ULL + RAMSES_BIT_RATE_BPS - 1) /
-          RAMSES_BIT_RATE_BPS);
-      const uint32_t tx_timeout_ms = tx_airtime_ms + TX_AIRTIME_GUARD_MS;
-      size_t sent = preload;
-      bool tx_fifo_underflow = false;
-      bool tx_fifo_write_failed = false;
-      bool tx_complete = false;
-      uint8_t last_status = 0;
-      while (millis() - tx_start_ms < tx_timeout_ms) {
-        // SNOP reports state on every pass. The low FIFO count is a saturating
-        // free-space value (15 means >=15), so use it only as a safe upper
-        // bound for each small burst, never as an exact FIFO occupancy value.
-        const uint8_t status = this->cc1101_.strobe(CC_SNOP);
-        last_status = status;
-        const uint8_t state = CC_STATE(status);
-        if (state == CC_STATE_TX_UNDERFLOW) {
-          tx_fifo_underflow = true;
-          break;
-        }
-
-        // The configured MCSM1.TXOFF_MODE is RX (0x30), so normal completion
-        // transitions directly to RX rather than IDLE. Accept either in case
-        // the radio reports IDLE during the transition.
-        if (sent == raw_frame.size() &&
-            (state == CC_STATE_IDLE || state == CC_STATE_RX)) {
-          tx_complete = true;
-          break;
-        }
-
-        const int gdo0_level = gpio_get_level(this->gdo0_pin_);
-        const uint8_t reported_free = status & CC_FIFO_MASK;
-        if (sent < raw_frame.size() && gdo0_level == 0 &&
-            reported_free != 0) {
-          // After the initial full preload, GDO0 goes low once the FIFO drains
-          // below 17 bytes, then remains low while refilling up to full. The
-          // SPI count is exact below 15 and means >=15 at 15, so 8-byte chunks
-          // remain within the known free-space lower bound.
-          const size_t chunk = std::min(
-              {TX_FIFO_REFILL_CHUNK_SIZE, static_cast<size_t>(reported_free),
-               raw_frame.size() - sent});
-          if (!this->cc1101_.write_fifo_burst(raw_frame.data() + sent, chunk)) {
-            tx_fifo_write_failed = true;
-            break;
-          }
-          sent += chunk;
-          ESP_LOGD(TAG,
-                   "CC1101 TX refill bytes=%u submitted=%u/%u GDO0=%d status=0x%02X",
-                   static_cast<unsigned>(chunk), static_cast<unsigned>(sent),
-                   static_cast<unsigned>(raw_frame.size()), gdo0_level, status);
-        } else {
-          vTaskDelay(pdMS_TO_TICKS(1));
-        }
-      }
-
-      if (!tx_complete) {
-        ESP_LOGE(TAG,
-                 "CC1101 TX stalled/incomplete: submitted=%u/%u GDO0=%d status=0x%02X state=0x%02X%s%s",
-                 static_cast<unsigned>(sent),
-                 static_cast<unsigned>(raw_frame.size()),
-                 gpio_get_level(this->gdo0_pin_), last_status,
-                 CC_STATE(last_status),
-                 tx_fifo_underflow ? " (TX FIFO underflow)" : "",
-                 tx_fifo_write_failed ? " (SPI FIFO write failed)" : "");
-      }
-
-      // Fixed-length mode returns the CC1101 to its configured TXOFF_MODE
-      // (RX) after the last packet byte leaves the FIFO. TXBYTES is diagnostic
-      // only; it is not proof that those bytes were emitted over RF.
-      const uint8_t final_txbytes = this->cc1101_.read_reg(CC_TXBYTES);
-      const uint8_t final_marcstate = this->cc1101_.read_reg(CC_MARCSTATE);
-      const uint8_t remaining = final_txbytes & 0x7F;
-      const uint8_t final_state = final_marcstate & RAMSES_MARCSTATE_MASK;
-      if (tx_complete &&
-          (final_state == RAMSES_MARCSTATE_IDLE ||
-           final_state == RAMSES_MARCSTATE_RX) &&
-          remaining == 0 && !tx_fifo_underflow) {
-        ESP_LOGI(TAG,
-                 "CC1101 TX packet controller completed: frame=%u submitted=%u TXBYTES=%u MARCSTATE=0x%02X underflow=0",
-                 static_cast<unsigned>(raw_frame.size()),
-                 static_cast<unsigned>(sent), remaining, final_state);
-      } else if (!tx_complete || tx_fifo_underflow ||
-                 (final_state != RAMSES_MARCSTATE_IDLE &&
-                  final_state != RAMSES_MARCSTATE_RX) ||
-                 remaining != 0) {
-        ESP_LOGE(TAG,
-                 "CC1101 TX not confirmed: frame=%u submitted=%u TXBYTES=%u MARCSTATE=0x%02X underflow=%u",
-                 static_cast<unsigned>(raw_frame.size()),
-                 static_cast<unsigned>(sent),
-                 remaining, final_state, tx_fifo_underflow ||
-                                                  (final_txbytes & 0x80) != 0);
-      }
-
-      if (!this->cc1101_.apply_ramses_config()) {
-        ESP_LOGE(TAG, "Unable to restore CC1101 RX after TX");
-        this->mark_failed();
-      }
-      this->frame_handler_.rx_enable();
-
-      xSemaphoreGive(this->radio_mutex_);
+      sent += chunk;
+      ESP_LOGD(TAG,
+               "CC1101 TX refill bytes=%u submitted=%u/%u GDO0=%d status=0x%02X",
+               static_cast<unsigned>(chunk), static_cast<unsigned>(sent),
+               static_cast<unsigned>(tx_stream.size()), gdo0_level, status);
+    } else {
+      vTaskDelay(pdMS_TO_TICKS(1));
     }
   }
+
+  if (!tx_complete) {
+    ESP_LOGE(TAG,
+             "CC1101 TX stalled/incomplete: submitted=%u/%u GDO0=%d status=0x%02X state=0x%02X%s%s",
+             static_cast<unsigned>(sent),
+             static_cast<unsigned>(tx_stream.size()),
+             gpio_get_level(this->gdo0_pin_), last_status, CC_STATE(last_status),
+             tx_fifo_underflow ? " (TX FIFO underflow)" : "",
+             tx_fifo_write_failed ? " (SPI FIFO write failed)" : "");
+  }
+
+  const uint8_t final_txbytes = this->cc1101_.read_reg(CC_TXBYTES);
+  const uint8_t final_marcstate = this->cc1101_.read_reg(CC_MARCSTATE);
+  const uint8_t remaining = final_txbytes & 0x7F;
+  const uint8_t final_state = final_marcstate & RAMSES_MARCSTATE_MASK;
+  if (tx_complete &&
+      (final_state == RAMSES_MARCSTATE_IDLE ||
+       final_state == RAMSES_MARCSTATE_RX) &&
+      remaining == 0 && !tx_fifo_underflow) {
+    ESP_LOGI(TAG,
+             "CC1101 TX packet controller completed: frame_octets=%u FIFO_bytes=%u submitted=%u TXBYTES=%u MARCSTATE=0x%02X underflow=0",
+             static_cast<unsigned>(frame_octets.size()),
+             static_cast<unsigned>(tx_stream.size()),
+             static_cast<unsigned>(sent), remaining, final_state);
+  } else {
+    ESP_LOGE(TAG,
+             "CC1101 TX not confirmed: frame_octets=%u FIFO_bytes=%u submitted=%u TXBYTES=%u MARCSTATE=0x%02X underflow=%u",
+             static_cast<unsigned>(frame_octets.size()),
+             static_cast<unsigned>(tx_stream.size()),
+             static_cast<unsigned>(sent), remaining, final_state,
+             tx_fifo_underflow || (final_txbytes & 0x80) != 0);
+    if (!this->cc1101_.recover_tx_fifo())
+      ESP_LOGE(TAG, "CC1101 TX FIFO recovery failed");
+  }
+
+  if (!this->cc1101_.apply_ramses_config()) {
+    ESP_LOGE(TAG, "Unable to restore CC1101 RX after TX");
+    this->mark_failed();
+  }
+  this->frame_handler_.rx_enable();
+  xSemaphoreGive(this->radio_mutex_);
 }
 
 void RamsesESPComponent::dump_config() {
