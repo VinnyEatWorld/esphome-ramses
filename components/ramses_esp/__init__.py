@@ -28,6 +28,7 @@ CONF_GDO0_PIN = "gdo0_pin"
 CONF_GDO2_PIN = "gdo2_pin"
 CONF_UART_NUM = "uart_num"
 CONF_COMMAND = "command"
+CONF_RAMSES_ESP_ID = "ramses_esp_id"
 
 CONFIG_SCHEMA = cv.Schema(
     {

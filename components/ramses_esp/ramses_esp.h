@@ -4,6 +4,9 @@
 #include "esphome/core/automation.h"
 #include "esphome/core/component.h"
 #include "esphome/components/spi/spi.h"
+#ifdef USE_SENSOR
+#include "esphome/components/sensor/sensor.h"
+#endif
 #include "esphome/core/gpio.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -16,6 +19,10 @@
 
 namespace esphome {
 namespace ramses_esp {
+
+#ifdef USE_SENSOR
+class RamsesDiagnosticSensor : public sensor::Sensor {};
+#endif
 
 using RamsesSPIDevice = spi::SPIDevice<spi::BIT_ORDER_MSB_FIRST,
                                         spi::CLOCK_POLARITY_LOW,
@@ -38,6 +45,17 @@ public:
     this->uart_num_ = static_cast<uart_port_t>(uart_num);
   }
   void set_port(uint16_t port) { this->port_ = port; }
+#ifdef USE_SENSOR
+  void set_uart_rx_bytes_sensor(sensor::Sensor *sensor) {
+    this->uart_rx_bytes_sensor_ = sensor;
+  }
+  void set_uart_last_byte_age_sensor(sensor::Sensor *sensor) {
+    this->uart_last_byte_age_sensor_ = sensor;
+  }
+  void set_last_valid_frame_age_sensor(sensor::Sensor *sensor) {
+    this->last_valid_frame_age_sensor_ = sensor;
+  }
+#endif
 
   void cc1101_select() override { this->enable(); }
   void cc1101_deselect() override { this->disable(); }
@@ -76,7 +94,7 @@ protected:
   void handle_tcp_clients();
   void broadcast_hgi80(const std::string &hgi80);
   void process_tx_queue();
-  void log_cc1101_diagnostics();
+  void update_rx_diagnostic_sensors();
 
   static void radio_task_trampoline(void *arg);
   void radio_task();
@@ -98,8 +116,15 @@ protected:
   std::vector<int> client_fds_;
 
   bool paused_{false};
-  bool cc1101_initialized_{false};
-  uint32_t last_cc1101_diagnostics_ms_{0};
+  uint32_t last_rx_diagnostic_update_ms_{0};
+  uint64_t last_published_uart_rx_bytes_{0};
+  bool has_published_uart_rx_bytes_{false};
+
+#ifdef USE_SENSOR
+  sensor::Sensor *uart_rx_bytes_sensor_{nullptr};
+  sensor::Sensor *uart_last_byte_age_sensor_{nullptr};
+  sensor::Sensor *last_valid_frame_age_sensor_{nullptr};
+#endif
 
   std::vector<std::function<void(const std::string &)>> on_message_callbacks_;
   std::vector<std::function<void(const RamsesMessage &)>>

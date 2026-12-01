@@ -136,6 +136,14 @@ void RamsesFrameHandler::work() {
   int bytes_read;
   while ((bytes_read = uart_read_bytes(this->uart_num_, buf, sizeof(buf), 0)) >
          0) {
+    portENTER_CRITICAL(&this->diagnostics_mux_);
+    this->diagnostics_.uart_rx_bytes_total +=
+        static_cast<uint32_t>(bytes_read);
+    this->diagnostics_.last_uart_byte_s =
+        static_cast<uint64_t>(esp_timer_get_time() / 1000000ULL);
+    this->diagnostics_.has_uart_byte = true;
+    portEXIT_CRITICAL(&this->diagnostics_mux_);
+
     for (int i = 0; i < bytes_read; i++) {
       this->process_rx_byte(buf[i]);
     }
@@ -153,6 +161,14 @@ void RamsesFrameHandler::work() {
       }
     }
   }
+}
+
+RamsesRxDiagnostics RamsesFrameHandler::get_rx_diagnostics() {
+  RamsesRxDiagnostics result;
+  portENTER_CRITICAL(&this->diagnostics_mux_);
+  result = this->diagnostics_;
+  portEXIT_CRITICAL(&this->diagnostics_mux_);
+  return result;
 }
 
 static uint8_t next_state_after_hdr(uint8_t fields) {
@@ -345,6 +361,12 @@ void RamsesFrameHandler::handle_rx_done() {
   }
 
   if (this->current_msg_.is_valid()) {
+    portENTER_CRITICAL(&this->diagnostics_mux_);
+    this->diagnostics_.last_valid_frame_s =
+        static_cast<uint64_t>(esp_timer_get_time() / 1000000ULL);
+    this->diagnostics_.has_valid_frame = true;
+    portEXIT_CRITICAL(&this->diagnostics_mux_);
+
     std::string hgi80 = this->current_msg_.to_hgi80();
     ESP_LOGI(TAG, "RX: %s", hgi80.c_str());
     if (this->on_message_cb_ != nullptr) {

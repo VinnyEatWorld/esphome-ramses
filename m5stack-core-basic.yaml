@@ -14,7 +14,18 @@ external_components:
     components: [ramses_esp]
 
 logger:
-  level: DEBUG
+  level: INFO
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "ramses-m5stack-fallback"
+    password: !secret wifi_ap_password
+
+captive_portal:
+
+api:
 
 spi:
   id: shared_spi
@@ -30,3 +41,22 @@ ramses_esp:
   gdo2_pin: GPIO35
   uart_num: 1
   port: 6638
+
+# These read-only diagnostics distinguish UART activity from successful frame
+# decoding. Ages are seconds since the most recent event and stay at the last
+# value until another byte or valid frame arrives.
+sensor:
+  - platform: ramses_esp
+    ramses_esp_id: ramses_hub
+    type: uart_rx_bytes
+    name: "RAMSES UART RX Bytes"
+
+  - platform: ramses_esp
+    ramses_esp_id: ramses_hub
+    type: uart_last_byte_age
+    name: "RAMSES UART Last Byte Age"
+
+  - platform: ramses_esp
+    ramses_esp_id: ramses_hub
+    type: last_valid_frame_age
+    name: "RAMSES Last Valid Frame Age"

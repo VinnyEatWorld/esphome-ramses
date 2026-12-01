@@ -3,6 +3,7 @@
 #include "cc1101_driver.h"
 #include "driver/gpio.h"
 #include "driver/uart.h"
+#include "freertos/FreeRTOS.h"
 #include "ramses_message.h"
 #include <cstddef>
 #include <cstdint>
@@ -20,6 +21,14 @@ enum FrameRxState {
   FRM_RX_ABORT
 };
 
+struct RamsesRxDiagnostics {
+  uint64_t uart_rx_bytes_total{0};
+  uint64_t last_uart_byte_s{0};
+  uint64_t last_valid_frame_s{0};
+  bool has_uart_byte{false};
+  bool has_valid_frame{false};
+};
+
 class RamsesFrameHandler {
 public:
   RamsesFrameHandler() = default;
@@ -30,6 +39,7 @@ public:
     this->on_message_cb_ = cb;
   }
   uint32_t get_last_rx_ms() const { return this->last_rx_ms_; }
+  RamsesRxDiagnostics get_rx_diagnostics();
 
   void rx_enable();
   void rx_disable();
@@ -61,6 +71,8 @@ protected:
 
   std::function<void(const RamsesMessage &)> on_message_cb_{nullptr};
   uint32_t last_rx_ms_{0};
+  portMUX_TYPE diagnostics_mux_ = portMUX_INITIALIZER_UNLOCKED;
+  RamsesRxDiagnostics diagnostics_;
 };
 
 } // namespace ramses_esp

@@ -353,6 +353,32 @@ The CC1101 connects via SPI (for register configuration and transmit control). `
 
 Compatible ready-made hardware includes custom ESP32-C6 Sub-1GHz boards by IMMRMKW ([Elecram Shop](https://elecram.com/products/esp32-c6-wifi-zigbee-to-855-925mhz-wireless?variant=52605637099853) / [Tindie](https://www.tindie.com/products/elecram/esp32-c6-wifizigbee-to-855-925mhz-wireless/)).
 
+### RX Diagnostics Sensors
+
+The `ramses_esp` sensor platform exposes three diagnostic values to Home Assistant. Values update every 10 seconds, without periodic CC1101 register logging:
+
+```yaml
+sensor:
+  - platform: ramses_esp
+    ramses_esp_id: ramses_hub
+    type: uart_rx_bytes
+    name: "RAMSES UART RX Bytes"
+
+  - platform: ramses_esp
+    ramses_esp_id: ramses_hub
+    type: uart_last_byte_age
+    name: "RAMSES UART Last Byte Age"
+
+  - platform: ramses_esp
+    ramses_esp_id: ramses_hub
+    type: last_valid_frame_age
+    name: "RAMSES Last Valid Frame Age"
+```
+
+`uart_rx_bytes` counts bytes drained from the ESP32 UART by the receiver task. The two age sensors report seconds since the most recently drained UART byte and most recently decoded valid RAMSES frame. The age sensors remain unset until their first event, then continue increasing if traffic stops. Together they help separate loss of UART activity from a parser that is receiving bytes but no longer completing valid frames. They do not prove that RF is present at the CC1101 or that every physical UART byte was received; UART FIFO overruns can discard bytes before the software counts them.
+
+The M5Stack Core Basic example includes Wi-Fi, the native ESPHome API, and these sensors. Copy `secrets.yaml.example` to `secrets.yaml` and fill in the Wi-Fi credentials before using it.
+
 ---
 
 ## Advanced: Radio Time-Sharing (`cc1101_multiplexer`)

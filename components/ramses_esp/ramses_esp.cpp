@@ -12,65 +12,7 @@
 #include <unistd.h>
 
 static const char *const TAG = "ramses_esp";
-static const char *const CC1101_DIAG_TAG = "cc1101";
-static constexpr char RAMSES_ESP_COMPONENT_VERSION[] = "0.1.0";
-static constexpr uint8_t RAMSES_MARCSTATE_IDLE = 0x01;
-static constexpr uint8_t RAMSES_MARCSTATE_RX = 0x0D;
-static constexpr uint8_t RAMSES_MARCSTATE_MASK = 0x1F;
-static constexpr uint32_t CC1101_DIAGNOSTICS_INTERVAL_MS = 5000;
-
-static const char *cc1101_marcstate_name(uint8_t state) {
-  switch (state & RAMSES_MARCSTATE_MASK) {
-  case 0x00:
-    return "SLEEP";
-  case 0x01:
-    return "IDLE";
-  case 0x02:
-    return "XOFF";
-  case 0x03:
-    return "VCOON_MC";
-  case 0x04:
-    return "REGON_MC";
-  case 0x05:
-    return "MANCAL";
-  case 0x06:
-    return "VCOON";
-  case 0x07:
-    return "REGON";
-  case 0x08:
-    return "STARTCAL";
-  case 0x09:
-    return "BWBOOST";
-  case 0x0A:
-    return "FS_LOCK";
-  case 0x0B:
-    return "IFADCON";
-  case 0x0C:
-    return "ENDCAL";
-  case 0x0D:
-    return "RX";
-  case 0x0E:
-    return "RX_END";
-  case 0x0F:
-    return "RX_RST";
-  case 0x10:
-    return "TXRX_SWITCH";
-  case 0x11:
-    return "RXFIFO_OVERFLOW";
-  case 0x12:
-    return "FSTXON";
-  case 0x13:
-    return "TX";
-  case 0x14:
-    return "TX_END";
-  case 0x15:
-    return "RXTX_SWITCH";
-  case 0x16:
-    return "TXFIFO_UNDERFLOW";
-  default:
-    return "UNKNOWN";
-  }
-}
+static constexpr char RAMSES_ESP_COMPONENT_VERSION[] = "0.2.0";
 
 namespace esphome {
 namespace ramses_esp {
@@ -92,8 +34,6 @@ void RamsesESPComponent::setup() {
     this->mark_failed();
     return;
   }
-  this->cc1101_initialized_ = true;
-
   if (!this->frame_handler_.init(this->uart_num_, this->gdo0_pin_,
                                  this->gdo2_pin_, &this->cc1101_)) {
     ESP_LOGE(TAG, "Failed to initialize RAMSES frame handler!");
@@ -227,9 +167,7 @@ void RamsesESPComponent::loop() {
   // 2. Accept and manage TCP clients
   this->handle_tcp_clients();
 
-  // Keep diagnostics in the ESPHome loop, with radio access arbitrated by the
-  // same mutex as the RX worker and TX path.
-  this->log_cc1101_diagnostics();
+  this->update_rx_diagnostic_sensors();
 
   // 3. Process outbound RAMSES messages
   if (!this->paused_) {
@@ -237,40 +175,36 @@ void RamsesESPComponent::loop() {
   }
 }
 
-void RamsesESPComponent::log_cc1101_diagnostics() {
-  if (!this->cc1101_initialized_ || this->radio_mutex_ == nullptr)
-    return;
-
+void RamsesESPComponent::update_rx_diagnostic_sensors() {
   const uint32_t now_ms = millis();
-  if (now_ms - this->last_cc1101_diagnostics_ms_ <
-      CC1101_DIAGNOSTICS_INTERVAL_MS)
+  constexpr uint32_t UPDATE_INTERVAL_MS = 10000;
+  if (now_ms - this->last_rx_diagnostic_update_ms_ < UPDATE_INTERVAL_MS)
     return;
 
-  // Do not wait behind radio work. A missed diagnostics interval is harmless;
-  // retry on a subsequent loop iteration instead of delaying ESPHome or TX.
-  if (xSemaphoreTake(this->radio_mutex_, 0) != pdTRUE)
-    return;
+  this->last_rx_diagnostic_update_ms_ = now_ms;
+  const RamsesRxDiagnostics diagnostics = this->frame_handler_.get_rx_diagnostics();
 
-  const uint8_t marcstate =
-      this->cc1101_.read_reg(CC_MARCSTATE) & RAMSES_MARCSTATE_MASK;
-  const uint8_t rxbytes = this->cc1101_.read_reg(CC_RXBYTES);
-  const uint8_t txbytes = this->cc1101_.read_reg(CC_TXBYTES);
-  const uint8_t iocfg2 = this->cc1101_.read_reg(CC_IOCFG2);
-  const int gdo2_level = this->gdo2_pin_ == GPIO_NUM_NC
-                             ? -1
-                             : gpio_get_level(this->gdo2_pin_);
-  const int gdo0_level = this->gdo0_pin_ == GPIO_NUM_NC
-                             ? -1
-                             : gpio_get_level(this->gdo0_pin_);
+#ifdef USE_SENSOR
+  if (this->uart_rx_bytes_sensor_ != nullptr &&
+      (!this->has_published_uart_rx_bytes_ ||
+       diagnostics.uart_rx_bytes_total != this->last_published_uart_rx_bytes_)) {
+    this->uart_rx_bytes_sensor_->publish_state(
+        static_cast<float>(diagnostics.uart_rx_bytes_total));
+    this->last_published_uart_rx_bytes_ = diagnostics.uart_rx_bytes_total;
+    this->has_published_uart_rx_bytes_ = true;
+  }
 
-  ESP_LOGI(CC1101_DIAG_TAG,
-           "MARCSTATE=0x%02X (%s), RXBYTES=%u overflow=%u, TXBYTES=%u underflow=%u, IOCFG2=0x%02X, GDO2=%d, GDO0=%d",
-           marcstate, cc1101_marcstate_name(marcstate), rxbytes & 0x7F,
-           (rxbytes & 0x80) != 0, txbytes & 0x7F, (txbytes & 0x80) != 0,
-           iocfg2, gdo2_level, gdo0_level);
-
-  this->last_cc1101_diagnostics_ms_ = now_ms;
-  xSemaphoreGive(this->radio_mutex_);
+  const uint64_t now_s = static_cast<uint64_t>(esp_timer_get_time() / 1000000ULL);
+  if (this->uart_last_byte_age_sensor_ != nullptr && diagnostics.has_uart_byte) {
+    this->uart_last_byte_age_sensor_->publish_state(
+        static_cast<float>(now_s - diagnostics.last_uart_byte_s));
+  }
+  if (this->last_valid_frame_age_sensor_ != nullptr &&
+      diagnostics.has_valid_frame) {
+    this->last_valid_frame_age_sensor_->publish_state(
+        static_cast<float>(now_s - diagnostics.last_valid_frame_s));
+  }
+#endif
 }
 
 bool RamsesESPComponent::send_message(const RamsesMessage &msg) {
