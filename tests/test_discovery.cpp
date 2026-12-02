@@ -1,5 +1,6 @@
 #include "components/ramses_discovery/ramses_discovery.h"
 #include "components/ramses_esp/ramses_decoder.h"
+#include "components/ramses_esp/ramses_poller.h"
 #include "esphome/core/application.h"
 #include <cassert>
 #include <filesystem>
@@ -397,6 +398,12 @@ void test_json_generation_and_device_yaml() {
   TEST_ASSERT(json.find("\"opcode_name\": \"Device Info / Signature\"") !=
                   std::string::npos,
               "JSON contains decoded opcode name");
+  TEST_ASSERT(json.find("\"entity_slots\":") != std::string::npos,
+              "JSON contains entity_slots telemetry");
+  TEST_ASSERT(json.find("\"dropped_entities\":") != std::string::npos,
+              "JSON contains dropped_entities count");
+  TEST_ASSERT(json.find("\"sensor\": {\"used\":") != std::string::npos,
+              "JSON contains sensor slot stats");
 }
 
 void test_traffic_stream_and_foldout_decoding() {
@@ -437,6 +444,250 @@ void test_traffic_stream_and_foldout_decoding() {
               "JSON contains decoded field name");
 }
 
+void test_ufc_discovery_and_30c9() {
+  std::cout
+      << "\n--- Testing UFC (02:) Heat Classification & 30C9 Circuits ---\n";
+  RamsesDiscoveryComponent discovery;
+
+  // HCC100 frames from upstream ramses_rf de79447a (issue 1384)
+  discovery.on_message(
+      parse_msg("060  I --- 02:088037 --:------ 02:088037 30C9 018 "
+                "E107B1E206FBE37FFFE47FFFE57FFFE67FFF"));
+  discovery.on_message(
+      parse_msg("060  I --- 02:088017 --:------ 02:088017 30C9 018 "
+                "E107A9E20794E307A9E407B1E57FFFE67FFF"));
+  discovery.on_message(parse_msg(
+      "060  I --- 02:088017 --:------ 02:088017 3150 008 2106220A230824C6"));
+
+  const auto &devices = discovery.get_devices();
+  TEST_ASSERT(devices.count("02:088037") == 1, "Discovered UFC 02:088037");
+  TEST_ASSERT(devices.count("02:088017") == 1, "Discovered UFC 02:088017");
+
+  const auto &ufc_037 = devices.at("02:088037");
+  TEST_ASSERT(ufc_037.device_type == "ufc", "02:088037 classified as ufc");
+  TEST_ASSERT(!ufc_037.is_hvac, "02:088037 is NOT classified as hvac");
+  TEST_ASSERT(ufc_037.zones.size() == 2,
+              "02:088037 keeps 2 valid circuits (ignores 0x7FFF)");
+  TEST_ASSERT(ufc_037.zones.count(0xE1) == 1 &&
+                  std::abs(ufc_037.zones.at(0xE1).last_temp - 19.69f) < 0.01f,
+              "02:088037 Circuit E1 temp is 19.69 C");
+  TEST_ASSERT(ufc_037.zones.count(0xE2) == 1 &&
+                  std::abs(ufc_037.zones.at(0xE2).last_temp - 17.87f) < 0.01f,
+              "02:088037 Circuit E2 temp is 17.87 C");
+
+  const auto &ufc_017 = devices.at("02:088017");
+  TEST_ASSERT(ufc_017.device_type == "ufc", "02:088017 classified as ufc");
+  TEST_ASSERT(ufc_017.zones.size() == 4,
+              "02:088017 keeps 4 valid circuits (E1-E4)");
+  TEST_ASSERT(ufc_017.last_telemetry.count("heat_demand") == 1 &&
+                  std::abs(ufc_017.last_telemetry.at("heat_demand") - 99.0f) <
+                      0.1f,
+              "02:088017 3150 max heat_demand is 99.0%");
+
+  std::string dev_yaml = discovery.generate_device_yaml(ufc_017);
+  TEST_ASSERT(dev_yaml.find("type: zone_temperature") != std::string::npos,
+              "UFC device YAML emits zone_temperature");
+  TEST_ASSERT(dev_yaml.find("zone_index: 225") != std::string::npos,
+              "UFC device YAML emits zone_index: 225 (0xE1)");
+  TEST_ASSERT(dev_yaml.find("type: heat_demand") != std::string::npos,
+              "UFC device YAML emits heat_demand");
+  TEST_ASSERT(dev_yaml.find("fan:") == std::string::npos,
+              "UFC device YAML does NOT emit fan platform");
+
+  std::string full_yaml = discovery.generate_yaml();
+  TEST_ASSERT(full_yaml.find("zone_index: 225") != std::string::npos,
+              "Full YAML contains UFC circuit zone_index: 225");
+  TEST_ASSERT(full_yaml.find("fan:") == std::string::npos,
+              "Full YAML does NOT emit fan platform for UFCs");
+
+  std::string json = discovery.generate_json(1000);
+  TEST_ASSERT(json.find("\"device_type\": \"ufc\"") != std::string::npos,
+              "JSON reports device_type: ufc");
+  TEST_ASSERT(json.find("\"type_label\": \"UFH Controller (HCE80/HCC100)\"") !=
+                  std::string::npos,
+              "JSON reports UFH Controller type_label");
+}
+
+void test_controller_zone_bounds_and_sentinels() {
+  std::cout << "\n--- Testing Controller Zone Bounds & 0x7FFF Sentinels ---\n";
+  RamsesDiscoveryComponent discovery;
+
+  // 30C9: Zone 0 valid (21.20 C), Zone 1 invalid (0x7FFF), FA & E1 out of
+  // range
+  discovery.on_message(
+      parse_msg("045  I --- 01:145678 --:------ 01:145678 30C9 012 "
+                "000848017FFFFA0848E10848"));
+  // 2309: Zone 2 valid (20.00 C), Zone 3 invalid (0x7FFF), FC out of range
+  discovery.on_message(parse_msg(
+      "045  I --- 01:145678 --:------ 01:145678 2309 009 0207D0037FFFFC07D0"));
+  // 0004: Domain FA ("DHW") must not create a zone
+  discovery.on_message(
+      parse_msg("045 RP --- 01:145678 18:005612 --:------ 0004 022 "
+                "FA004448570000000000000000000000000000000000"));
+
+  const auto &ctl = discovery.get_devices().at("01:145678");
+  TEST_ASSERT(ctl.zones.size() == 2,
+              "Controller keeps only valid zones 0 and 2");
+  TEST_ASSERT(ctl.zones.count(0) == 1 && ctl.zones.at(0).has_temp,
+              "Zone 0 has valid temperature");
+  TEST_ASSERT(ctl.zones.count(2) == 1 && ctl.zones.at(2).has_setpoint,
+              "Zone 2 has valid setpoint");
+  TEST_ASSERT(ctl.zones.count(1) == 0, "Zone 1 (0x7FFF temp) ignored");
+  TEST_ASSERT(ctl.zones.count(3) == 0, "Zone 3 (0x7FFF setpoint) ignored");
+  TEST_ASSERT(ctl.zones.count(0xE1) == 0, "Circuit 0xE1 ignored on CTL");
+  TEST_ASSERT(ctl.zones.count(0xFA) == 0, "Domain 0xFA ignored on CTL");
+  TEST_ASSERT(ctl.zones.count(0xFC) == 0, "Domain 0xFC ignored on CTL");
+}
+
+void test_quiet_co2_sensor_reclassification() {
+  std::cout << "\n--- Testing Quiet 32: CO2 Sensor Reclassification ---\n";
+  RamsesDiscoveryComponent discovery;
+
+  // 1. Standalone quiet 32: CO2 sensor broadcasting 3x I 1298 (600 ppm)
+  for (int i = 0; i < 3; ++i) {
+    discovery.on_message(
+        parse_msg("045  I --- 32:090174 --:------ 32:090174 1298 003 000258"));
+  }
+  const auto &co2_dev = discovery.get_devices().at("32:090174");
+  TEST_ASSERT(co2_dev.device_type == "sensor",
+              "Quiet 32: CO2 sensor reclassified from hvac to sensor");
+  TEST_ASSERT(!co2_dev.is_hvac, "Quiet 32: CO2 sensor has is_hvac == false");
+  TEST_ASSERT(co2_dev.last_telemetry.count("co2") == 1 &&
+                  std::abs(co2_dev.last_telemetry.at("co2") - 600.0f) < 0.1f,
+              "Quiet 32: CO2 telemetry is 600 ppm");
+
+  std::string co2_yaml = discovery.generate_device_yaml(co2_dev);
+  TEST_ASSERT(co2_yaml.find("type: co2") != std::string::npos,
+              "CO2 sensor YAML emits type: co2");
+  TEST_ASSERT(co2_yaml.find("fan:") == std::string::npos,
+              "CO2 sensor YAML does NOT emit fan platform");
+
+  // 4th I 1298 (800 ppm) continues updating telemetry via process_sensor_packet
+  discovery.on_message(
+      parse_msg("045  I --- 32:090174 --:------ 32:090174 1298 003 000320"));
+  TEST_ASSERT(std::abs(co2_dev.last_telemetry.at("co2") - 800.0f) < 0.1f,
+              "Reclassified 32: CO2 sensor updates to 800 ppm");
+
+  // 2. Gateway RQ 2411 probe does NOT prevent quiet CO2 reclassification
+  discovery.on_message(
+      parse_msg("045 RQ --- 18:000001 32:090175 --:------ 2411 001 00"));
+  for (int i = 0; i < 3; ++i) {
+    discovery.on_message(
+        parse_msg("045  I --- 32:090175 --:------ 32:090175 1298 003 000258"));
+  }
+  const auto &probed_co2 = discovery.get_devices().at("32:090175");
+  TEST_ASSERT(probed_co2.device_type == "sensor" && !probed_co2.is_hvac,
+              "Gateway RQ 2411 does not block 32: CO2 reclassification");
+
+  // 3. Integrated-CO2 fan emitting I 31DA + 3x I 1298 stays hvac
+  discovery.on_message(parse_msg(
+      "072  I --- 32:150000 63:262142 --:------ 31DA 030 "
+      "00EE180800085C0000000000000000000000000000000000000000000000"));
+  for (int i = 0; i < 3; ++i) {
+    discovery.on_message(
+        parse_msg("045  I --- 32:150000 --:------ 32:150000 1298 003 000258"));
+  }
+  const auto &int_fan = discovery.get_devices().at("32:150000");
+  TEST_ASSERT(int_fan.device_type == "hvac" && int_fan.is_hvac,
+              "Fan with I 31DA + I 1298 stays hvac");
+
+  // 4. Fan receiving RQ 2411 from a bound remote stays hvac
+  discovery.on_message(
+      parse_msg("045 RQ --- 37:169161 32:150001 --:------ 2411 001 00"));
+  for (int i = 0; i < 3; ++i) {
+    discovery.on_message(
+        parse_msg("045  I --- 32:150001 --:------ 32:150001 1298 003 000258"));
+  }
+  const auto &rem_fan = discovery.get_devices().at("32:150001");
+  TEST_ASSERT(rem_fan.device_type == "hvac" && rem_fan.is_hvac,
+              "Fan receiving remote RQ 2411 stays hvac");
+
+  // 5. Reclassified 32:090174 that later emits I 31DA promotes back to hvac
+  discovery.on_message(parse_msg(
+      "072  I --- 32:090174 63:262142 --:------ 31DA 030 "
+      "00EE180800085C0000000000000000000000000000000000000000000000"));
+  TEST_ASSERT(co2_dev.device_type == "hvac" && co2_dev.is_hvac,
+              "Later I 31DA promotes reclassified device back to hvac");
+}
+
+void test_poller_integration_and_reclassification() {
+  std::cout << "\n--- Testing Discovery <-> RamsesPoller Synchronization ---\n";
+  RamsesDiscoveryComponent discovery;
+  RamsesPoller poller;
+  poller.set_enabled(true);
+  discovery.set_poller(&poller);
+
+  // 1. Controller + zone 0
+  discovery.on_message(
+      parse_msg("064  I --- 01:145678 --:------ 01:145678 30C9 003 000850"));
+  // 2. OTB
+  discovery.on_message(
+      parse_msg("045  I --- 10:048122 --:------ 10:048122 3EF0 003 003200"));
+  // 3. UFC
+  discovery.on_message(
+      parse_msg("060  I --- 02:088037 --:------ 02:088037 30C9 006 E107B1"));
+  // 4. Battery TRV (must produce 0 tasks)
+  discovery.on_message(
+      parse_msg("080  I --- 04:089123 --:------ 01:145678 3150 002 0064"));
+
+  auto count_tasks_for = [&](const std::string &addr_str, uint16_t opcode = 0) {
+    RamsesAddress addr = RamsesAddress::from_string(addr_str);
+    size_t count = 0;
+    for (const auto &[k, t] : poller.get_tasks()) {
+      if (k.device_addr == addr && (opcode == 0 || k.opcode == opcode))
+        count++;
+    }
+    return count;
+  };
+
+  // CTL has 5 device tasks (10E0, 1F41, 2E04, 313F, 1100) + 4 zone 0 tasks
+  TEST_ASSERT(count_tasks_for("01:145678") == 9,
+              "CTL 01:145678 registered 9 poller tasks");
+  // OTB has 10E0 + 3EF0 + 12 OpenTherm Data-IDs = 14
+  TEST_ASSERT(count_tasks_for("10:048122") == 14,
+              "OTB 10:048122 registered 14 poller tasks");
+  // UFC has 10E0 + 1F09 = 2
+  TEST_ASSERT(count_tasks_for("02:088037") == 2,
+              "UFC 02:088037 registered 2 poller tasks");
+  // TRV has 0
+  TEST_ASSERT(count_tasks_for("04:089123") == 0,
+              "Battery TRV 04:089123 has 0 poller tasks");
+
+  // 5. Quiet 32: CO2 sensor starts as FAN (10E0 + 10D0), then reclassifies
+  //    to sensor/CO2 after 3x I 1298 (dropping 10D0 and reverting 10E0 to
+  //    daily)
+  RamsesAddress co2_addr = RamsesAddress::from_string("32:090174");
+  discovery.on_message(
+      parse_msg("045  I --- 32:090174 --:------ 32:090174 1298 003 000258"));
+  TEST_ASSERT(count_tasks_for("32:090174") == 2 &&
+                  count_tasks_for("32:090174", 0x10D0) == 1,
+              "Initial 32:090174 schedules FAN tasks (10E0 + 10D0)");
+
+  discovery.on_message(
+      parse_msg("045  I --- 32:090174 --:------ 32:090174 1298 003 000258"));
+  discovery.on_message(
+      parse_msg("045  I --- 32:090174 --:------ 32:090174 1298 003 000258"));
+  TEST_ASSERT(count_tasks_for("32:090174") == 1 &&
+                  count_tasks_for("32:090174", 0x10D0) == 0,
+              "Reclassified 32:090174 prunes 10D0 and keeps only 10E0");
+  auto t_it =
+      poller.get_tasks().find(PollingTaskKey{co2_addr, 0x10E0, false, 0});
+  TEST_ASSERT(t_it != poller.get_tasks().end() &&
+                  t_it->second.interval_s == POLL_INTERVAL_DAILY_S,
+              "Reclassified 32:090174 reverts 10E0 to daily interval");
+
+  // 6. Passive discovery (active_probing = false) registers 0 poller tasks
+  RamsesDiscoveryComponent passive_disc;
+  RamsesPoller passive_poller;
+  passive_poller.set_enabled(true);
+  passive_disc.set_active_probing(false);
+  passive_disc.set_poller(&passive_poller);
+  passive_disc.on_message(
+      parse_msg("045  I --- 10:048122 --:------ 10:048122 3EF0 003 003200"));
+  TEST_ASSERT(passive_poller.get_tasks().empty(),
+              "Passive discovery (active_probing=false) adds 0 poller tasks");
+}
+
 int main() {
   std::cout << "========================================\n";
   std::cout << "Running Ramses Discovery Platform Unit Tests\n";
@@ -449,6 +700,10 @@ int main() {
   test_hopper_d375_discovery();
   test_json_generation_and_device_yaml();
   test_traffic_stream_and_foldout_decoding();
+  test_ufc_discovery_and_30c9();
+  test_controller_zone_bounds_and_sentinels();
+  test_quiet_co2_sensor_reclassification();
+  test_poller_integration_and_reclassification();
 
   std::cout << "\n========================================\n";
   std::cout << "Results: " << tests_passed << "/" << tests_run

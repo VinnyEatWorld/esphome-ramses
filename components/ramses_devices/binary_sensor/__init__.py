@@ -46,7 +46,7 @@ CONFIG_SCHEMA = (
             cv.Required(CONF_TYPE): cv.enum(BINARY_SENSOR_TYPES, lower=True),
             cv.Optional(CONF_DEVICE_ADDRESS): cv.string,
             cv.Optional(CONF_RAMSES_ADDRESS): cv.string,
-            cv.Optional(CONF_ZONE_INDEX): cv.int_range(min=0, max=15),
+            cv.Optional(CONF_ZONE_INDEX): cv.int_range(min=0, max=255),
         }
     )
     .extend(cv.COMPONENT_SCHEMA)

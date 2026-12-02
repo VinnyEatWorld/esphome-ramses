@@ -16,7 +16,8 @@
 namespace esphome {
 namespace ramses_esp {
 class RamsesESPComponent;
-}
+class RamsesPoller;
+} // namespace ramses_esp
 
 namespace ramses_discovery {
 
@@ -54,14 +55,16 @@ struct DiscoveredPacket {
 
 struct DiscoveredDevice {
   ramses_esp::RamsesAddress address;
-  std::string device_type; // "controller", "trv", "opentherm", "hvac",
-                           // "sensor", "relay", "other"
+  std::string device_type; // "controller", "ufc", "trv", "opentherm",
+                           // "hvac", "sensor", "relay", "other"
   std::string oem_name{"generic"};
   ramses_esp::HvacScheme hvac_scheme{ramses_esp::HvacScheme::ORCON};
   bool oem_probed{false};
   bool is_hvac{false};
   bool has_dhw{false};
   bool dhw_probed{false};
+  uint16_t co2_broadcast_count{0};
+  bool has_fan_evidence{false};
   int8_t last_rssi{0};
   uint32_t last_seen_ms{0};
   std::set<uint16_t> seen_opcodes;
@@ -79,6 +82,7 @@ public:
   void set_parent(ramses_esp::RamsesESPComponent *parent) {
     this->parent_ = parent;
   }
+  void set_poller(ramses_esp::RamsesPoller *poller) { this->poller_ = poller; }
   void set_active_probing(bool active) { this->active_probing_ = active; }
   void set_probing_interval(uint32_t interval_ms) {
     this->probing_interval_ms_ = interval_ms;
@@ -125,6 +129,7 @@ public:
 
 protected:
   ramses_esp::RamsesESPComponent *parent_{nullptr};
+  ramses_esp::RamsesPoller *poller_{nullptr};
 #ifdef RAMSES_HAS_WEB_SERVER_BASE
   web_server_base::WebServerBase *web_server_base_{nullptr};
 #endif
@@ -143,11 +148,15 @@ protected:
   static constexpr size_t MAX_RECENT_PACKETS = 60;
 
   DiscoveredDevice &get_or_create_device(const ramses_esp::RamsesAddress &addr);
+  void sync_device_to_poller(const DiscoveredDevice &dev);
   void decode_packet_details(const ramses_esp::RamsesMessage &msg,
                              DiscoveredPacket &pkt);
   void process_controller_packet(DiscoveredDevice &dev,
                                  const ramses_esp::RamsesMessage &msg,
                                  uint16_t opcode);
+  void process_ufc_packet(DiscoveredDevice &dev,
+                          const ramses_esp::RamsesMessage &msg,
+                          uint16_t opcode);
   void process_hvac_packet(DiscoveredDevice &dev,
                            const ramses_esp::RamsesMessage &msg,
                            uint16_t opcode);

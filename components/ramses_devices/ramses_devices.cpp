@@ -73,11 +73,20 @@ decode_ventilation_bypass_position(const ramses_esp::RamsesMessage &msg,
     s.publish_state(dec->bypass_position);
 }
 
+static std::optional<ramses_esp::ActuatorStatePayload>
+decode_actuator_state_msg(const ramses_esp::RamsesMessage &msg) {
+  uint16_t opcode = ((uint16_t)msg.opcode[0] << 8) | msg.opcode[1];
+  uint8_t src_dev_class =
+      (msg.fields & RAMSES_F_ADDR0)
+          ? ramses_esp::RamsesAddress::from_bytes(msg.addr[0]).dev_class
+          : 0;
+  return ramses_esp::ActuatorStatePayload::decode(msg.payload, msg.n_payload,
+                                                  opcode, src_dev_class);
+}
+
 static void decode_actuator_modulation(const ramses_esp::RamsesMessage &msg,
                                        RamsesSensor &s) {
-  uint16_t opcode = ((uint16_t)msg.opcode[0] << 8) | msg.opcode[1];
-  auto dec = ramses_esp::ActuatorStatePayload::decode(msg.payload,
-                                                      msg.n_payload, opcode);
+  auto dec = decode_actuator_state_msg(msg);
   if (dec.has_value())
     s.publish_state(dec->modulation_percent);
 }
@@ -418,6 +427,16 @@ void RamsesSensor::handle_message(const ramses_esp::RamsesMessage &msg) {
 
 void RamsesSensor::setup() {
   this->setup_base();
+#ifdef USE_ESP_IDF
+  if (this->parent_ != nullptr && this->device_address_.is_valid) {
+    this->parent_->register_polled_device(this->device_address_,
+                                          ramses_esp::PollerDeviceType::AUTO);
+    if (this->device_address_.dev_class == 1 && this->zone_index_.has_value()) {
+      this->parent_->register_polled_zone(this->device_address_,
+                                          *this->zone_index_);
+    }
+  }
+#endif
   if (!this->has_accuracy_decimals()) {
     this->set_accuracy_decimals(
         SENSOR_SPECS[static_cast<size_t>(this->sensor_type_)]
@@ -472,9 +491,7 @@ decode_ventilation_bypass_active(const ramses_esp::RamsesMessage &msg,
 
 static void decode_actuator_relay(const ramses_esp::RamsesMessage &msg,
                                   RamsesBinarySensor &bs) {
-  uint16_t opcode = ((uint16_t)msg.opcode[0] << 8) | msg.opcode[1];
-  auto dec = ramses_esp::ActuatorStatePayload::decode(msg.payload,
-                                                      msg.n_payload, opcode);
+  auto dec = decode_actuator_state_msg(msg);
   if (dec.has_value())
     bs.publish_state(dec->relay_active);
 }
@@ -564,7 +581,15 @@ static const BinarySensorSpec BINARY_SENSOR_SPECS[] = {
      3},
 };
 
-void RamsesBinarySensor::setup() { this->setup_base(); }
+void RamsesBinarySensor::setup() {
+  this->setup_base();
+#ifdef USE_ESP_IDF
+  if (this->parent_ != nullptr && this->device_address_.is_valid) {
+    this->parent_->register_polled_device(this->device_address_,
+                                          ramses_esp::PollerDeviceType::AUTO);
+  }
+#endif
+}
 
 bool RamsesBinarySensor::matches_opcode(uint16_t opcode) const {
   const auto &spec =

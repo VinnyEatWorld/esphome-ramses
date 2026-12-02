@@ -147,6 +147,12 @@ void RamsesFan::setup() {
   this->publish_state();
 
   this->setup_base();
+#ifdef USE_ESP_IDF
+  if (this->parent_ != nullptr && this->device_address_.is_valid) {
+    this->parent_->register_polled_device(this->device_address_,
+                                          ramses_esp::PollerDeviceType::FAN);
+  }
+#endif
 }
 
 void RamsesFan::loop() {
@@ -220,6 +226,35 @@ ramses_esp::RamsesAddress RamsesFan::get_effective_sender_address() const {
     return this->remote_address_;
   }
   return this->derive_remote_from_chip_id();
+}
+
+static int preset_to_speed_percent(ramses_esp::FanPresetMode mode) {
+  switch (mode) {
+  case ramses_esp::FanPresetMode::OFF:
+    return 0;
+  case ramses_esp::FanPresetMode::AWAY:
+    return 15;
+  case ramses_esp::FanPresetMode::LOW:
+    return 33;
+  case ramses_esp::FanPresetMode::AUTO:
+    return 50;
+  case ramses_esp::FanPresetMode::MEDIUM:
+    return 66;
+  case ramses_esp::FanPresetMode::HIGH:
+  case ramses_esp::FanPresetMode::BOOST:
+    return 100;
+  default:
+    return 0;
+  }
+}
+
+void RamsesFan::apply_preset_state_(ramses_esp::FanPresetMode mode,
+                                    int speed_percent) {
+  this->set_preset_mode_(ramses_esp::fan_preset_to_string(mode));
+  this->state = (mode != ramses_esp::FanPresetMode::OFF &&
+                 mode != ramses_esp::FanPresetMode::AWAY);
+  this->speed = speed_percent;
+  this->publish_state();
 }
 
 // ----------------------------------------------------------------
@@ -338,32 +373,32 @@ void RamsesFan::handle_message(const ramses_esp::RamsesMessage &msg) {
   // from either the configured device address or the remote address.
   bool from_device = address_matches(this->device_address_, msg);
   bool from_remote = address_matches(this->remote_address_, msg);
+  bool src_is_device = !this->device_address_.is_valid ||
+                       ((msg.fields & RAMSES_F_ADDR0) &&
+                        ramses_esp::RamsesAddress::from_bytes(msg.addr[0]) ==
+                            this->device_address_);
 
   if (opcode == 0x22F1 && (from_device || from_remote)) {
     auto dec = ramses_esp::FanStatePayload::decode(msg.payload, msg.n_payload,
                                                    this->scheme_);
     if (dec.has_value()) {
-      this->set_preset_mode_(
-          ramses_esp::fan_preset_to_string(dec->preset_mode));
-      this->state = dec->preset_mode != ramses_esp::FanPresetMode::OFF;
-      this->speed = dec->speed_percent;
-      this->publish_state();
+      this->apply_preset_state_(dec->preset_mode, dec->speed_percent);
     }
   } else if (!from_device) {
     return;
-  } else if (opcode == 0x31D9) {
-    // The MVS reports its confirmed mode in 31D9. Use the configured vendor
-    // mapping (Orcon for MVS-15RH) so Home Assistant reflects actual feedback.
+  } else if (opcode == 0x31D9 && src_is_device) {
+    // 31D9 reports the unit's active mode/status (essential for 31D9-only
+    // fans such as Orcon VMC-15RPS34 that never emit 31DA, and keeps state
+    // synced with non-cloned physical remotes). Ignore 2-byte bypass-only
+    // frames (preset_mode == UNKNOWN).
     auto dec = ramses_esp::HvacFanInfoPayload::decode(
         msg.payload, msg.n_payload, this->scheme_);
     if (dec.has_value() &&
         dec->preset_mode != ramses_esp::FanPresetMode::UNKNOWN) {
-      this->set_preset_mode_(
-          ramses_esp::fan_preset_to_string(dec->preset_mode));
-      this->state = dec->preset_mode != ramses_esp::FanPresetMode::OFF;
-      if (dec->fan_speed_percent.has_value())
-        this->speed = static_cast<int>(*dec->fan_speed_percent);
-      this->publish_state();
+      this->apply_preset_state_(
+          dec->preset_mode,
+          dec->fan_speed_percent.value_or(
+              preset_to_speed_percent(dec->preset_mode)));
     }
   } else if (opcode == 0x31DA) {
     // 31DA reports motor feedback / actual airflow (not commanded preset).

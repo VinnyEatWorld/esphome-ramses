@@ -215,7 +215,9 @@ void test_zone_name_codec_0004() {
   RamsesAddress dst = RamsesAddress::from_string("01:145678");
   RamsesMessage query = ZoneNamePayload::encode_query(src, dst, 2);
   TEST_ASSERT(query.type == RAMSES_MSG_RQ, "Zone name query is RQ");
-  TEST_ASSERT(query.payload[0] == 2, "Zone query requested index 2");
+  TEST_ASSERT(query.len == 2 && query.payload[0] == 2 &&
+                  query.payload[1] == 0x00,
+              "Zone query requested index 2 with 0x00 suffix");
 }
 
 void test_hvac_fan_codec_22f1() {
@@ -519,8 +521,9 @@ void test_ufh_bounds_22c9() {
 }
 
 void test_actuator_state_3ef0_3b00() {
-  std::cout << "\n--- Testing Opcode 0x3EF0 & 0x3B00 (Actuator State) ---\n";
-  // 3EF0 50% modulation: [0x00, 0x64, 0xFF] (100 / 200 = 50%)
+  std::cout
+      << "\n--- Testing Opcode 0x3EF0, 0x3EF1 & 0x3B00 (Actuator State) ---\n";
+  // 3EF0 BDR 50% modulation: [0x00, 0x64, 0xFF] (100 / 200 = 50%)
   const uint8_t payload_3ef0[] = {0x00, 0x64, 0xFF};
   auto dec_3ef0 =
       ActuatorStatePayload::decode(payload_3ef0, sizeof(payload_3ef0), 0x3EF0);
@@ -528,6 +531,74 @@ void test_actuator_state_3ef0_3b00() {
   TEST_ASSERT(std::abs(dec_3ef0->modulation_percent - 50.0f) < 0.1f,
               "3EF0 modulation is 50.0%");
   TEST_ASSERT(dec_3ef0->relay_active == true, "3EF0 relay is active");
+
+  auto dec_3ef0_bdr = ActuatorStatePayload::decode(
+      payload_3ef0, sizeof(payload_3ef0), 0x3EF0, 13);
+  TEST_ASSERT(dec_3ef0_bdr.has_value() &&
+                  std::abs(dec_3ef0_bdr->modulation_percent - 50.0f) < 0.1f,
+              "3EF0 BDR (13:) modulation 0x64 is 50.0%");
+
+  // 3EF0 OTB (10:) uses 1% steps (0x00..0x64)
+  const uint8_t payload_3ef0_otb[] = {0x00, 0x2A, 0x10}; // 42%
+  auto dec_3ef0_otb = ActuatorStatePayload::decode(
+      payload_3ef0_otb, sizeof(payload_3ef0_otb), 0x3EF0, 10);
+  TEST_ASSERT(dec_3ef0_otb.has_value() &&
+                  std::abs(dec_3ef0_otb->modulation_percent - 42.0f) < 0.1f,
+              "3EF0 OTB (10:) modulation 0x2A is 42.0%");
+
+  auto dec_3ef0_otb_100 = ActuatorStatePayload::decode(
+      payload_3ef0, sizeof(payload_3ef0), 0x3EF0, 10);
+  TEST_ASSERT(dec_3ef0_otb_100.has_value() &&
+                  std::abs(dec_3ef0_otb_100->modulation_percent - 100.0f) <
+                      0.1f,
+              "3EF0 OTB (10:) modulation 0x64 is 100.0%");
+
+  const uint8_t payload_3ef0_otb_clamp[] = {0x00, 0xC8,
+                                            0x10}; // out-of-spec 200
+  auto dec_3ef0_otb_clamp = ActuatorStatePayload::decode(
+      payload_3ef0_otb_clamp, sizeof(payload_3ef0_otb_clamp), 0x3EF0, 10);
+  TEST_ASSERT(
+      dec_3ef0_otb_clamp.has_value() &&
+          std::abs(dec_3ef0_otb_clamp->modulation_level - 1.0f) < 0.001f &&
+          std::abs(dec_3ef0_otb_clamp->modulation_percent - 100.0f) < 0.1f,
+      "3EF0 OTB (10:) out-of-spec 0xC8 clamped to 100.0%");
+
+  // 3EF1 7-byte BDR (13:): [domain, c_down(2), a_down(2), mod, flags]
+  const uint8_t payload_3ef1_bdr[] = {0x00, 0x00, 0xBF, 0x00, 0xBF, 0xC8, 0xFF};
+  auto dec_3ef1_bdr = ActuatorStatePayload::decode(
+      payload_3ef1_bdr, sizeof(payload_3ef1_bdr), 0x3EF1, 13);
+  TEST_ASSERT(dec_3ef1_bdr.has_value() &&
+                  std::abs(dec_3ef1_bdr->modulation_percent - 100.0f) < 0.1f,
+              "3EF1 7B BDR (13:) modulation 0xC8 is 100.0%");
+
+  // 3EF1 7-byte OTB (10:): [0x00, 0x7F, 0xFF, 0x00, 0x3C, 0x2A, 0x10] -> 42%
+  const uint8_t payload_3ef1_otb7[] = {0x00, 0x7F, 0xFF, 0x00,
+                                       0x3C, 0x2A, 0x10};
+  auto dec_3ef1_otb7 = ActuatorStatePayload::decode(
+      payload_3ef1_otb7, sizeof(payload_3ef1_otb7), 0x3EF1, 10);
+  TEST_ASSERT(dec_3ef1_otb7.has_value() &&
+                  std::abs(dec_3ef1_otb7->modulation_percent - 42.0f) < 0.1f,
+              "3EF1 7B OTB (10:) modulation 0x2A is 42.0%");
+
+  // 3EF1 6-byte OTB (10:): [c_down(2), a_down(2), flags, mod] -> 50%
+  const uint8_t payload_3ef1_otb6[] = {0x7F, 0xFF, 0x00, 0x3C, 0x10, 0x32};
+  auto dec_3ef1_otb6 = ActuatorStatePayload::decode(
+      payload_3ef1_otb6, sizeof(payload_3ef1_otb6), 0x3EF1, 10);
+  TEST_ASSERT(dec_3ef1_otb6.has_value() &&
+                  std::abs(dec_3ef1_otb6->modulation_percent - 50.0f) < 0.1f,
+              "3EF1 6B OTB (10:) modulation 0x32 is 50.0%");
+
+  // 3EF1 short query & 0xFF sentinel
+  const uint8_t payload_3ef1_rq[] = {0x00};
+  TEST_ASSERT(!ActuatorStatePayload::decode(payload_3ef1_rq,
+                                            sizeof(payload_3ef1_rq), 0x3EF1, 10)
+                   .has_value(),
+              "3EF1 short query returns nullopt");
+  const uint8_t payload_3ef1_na[] = {0x00, 0x00, 0xBF, 0x00, 0xBF, 0xFF, 0xFF};
+  TEST_ASSERT(!ActuatorStatePayload::decode(payload_3ef1_na,
+                                            sizeof(payload_3ef1_na), 0x3EF1, 13)
+                   .has_value(),
+              "3EF1 0xFF sentinel returns nullopt");
 
   // 3B00 sync: [0xFC, 0xC8] (200 / 200 = 100%)
   const uint8_t payload_3b00[] = {0xFC, 0xC8};
@@ -616,6 +687,99 @@ void test_hvac_fan_info_31d9() {
               "Vasco 0xC8 decoded as BOOST");
 }
 
+void test_polling_query_encoders_and_ot_decode() {
+  std::cout << "\n--- Testing Polling Query Encoders & OpenTherm 3220 Decode "
+               "Parity ---\n";
+  RamsesAddress hgi = RamsesAddress::from_string("18:000730");
+  RamsesAddress ctl = RamsesAddress::from_string("01:145038");
+  RamsesAddress otb = RamsesAddress::from_string("10:048122");
+  RamsesAddress fan = RamsesAddress::from_string("32:155617");
+
+  RamsesMessage q_2e04 = SystemModePayload::encode_query(hgi, ctl);
+  TEST_ASSERT(q_2e04.to_hgi80() ==
+                  "--- RQ --- 18:000730 01:145038 --:------ 2E04 001 FF",
+              "SystemMode query RQ 2E04 uses FF payload");
+
+  RamsesMessage q_10d0 = FilterInfoPayload::encode_query(hgi, fan);
+  TEST_ASSERT(q_10d0.to_hgi80() ==
+                  "--- RQ --- 18:000730 32:155617 --:------ 10D0 001 00",
+              "FilterInfo query RQ 10D0 addressed to fan");
+
+  RamsesMessage q_1f41 = DhwStatePayload::encode_query(hgi, ctl);
+  TEST_ASSERT(q_1f41.to_hgi80() ==
+                  "--- RQ --- 18:000730 01:145038 --:------ 1F41 001 00",
+              "DHW mode query RQ 1F41");
+
+  RamsesMessage q_3ef0 = ActuatorStatePayload::encode_query(hgi, otb);
+  TEST_ASSERT(q_3ef0.to_hgi80() ==
+                  "--- RQ --- 18:000730 10:048122 --:------ 3EF0 001 00",
+              "Actuator state query RQ 3EF0");
+
+  RamsesMessage q_30c9 = TemperaturePayload::encode_query(hgi, ctl, 2);
+  TEST_ASSERT(q_30c9.to_hgi80() ==
+                  "--- RQ --- 18:000730 01:145038 --:------ 30C9 001 02",
+              "Temperature query RQ 30C9 zone 02");
+
+  RamsesMessage q_000c = ZoneRolePayload::encode_query(hgi, ctl, 2);
+  TEST_ASSERT(q_000c.to_hgi80() ==
+                  "--- RQ --- 18:000730 01:145038 --:------ 000C 002 0204",
+              "ZoneRole query RQ 000C zone 02 role 04");
+
+  TEST_ASSERT(!OpenThermPayload::encode_query(hgi, otb, 0x00).has_value(),
+              "OpenTherm query refuses Data-ID 0x00");
+  auto q_19 = OpenThermPayload::encode_query(hgi, otb, 0x19);
+  TEST_ASSERT(
+      q_19.has_value() &&
+          q_19->to_hgi80() ==
+              "--- RQ --- 18:000730 10:048122 --:------ 3220 005 0080190000",
+      "OpenTherm 0x19 query has even parity bit (0080190000)");
+  auto q_11 = OpenThermPayload::encode_query(hgi, otb, 0x11);
+  TEST_ASSERT(
+      q_11.has_value() &&
+          q_11->to_hgi80() ==
+              "--- RQ --- 18:000730 10:048122 --:------ 3220 005 0000110000",
+      "OpenTherm 0x11 query has 0 parity bit (0000110000)");
+  auto q_38 = OpenThermPayload::encode_query(hgi, otb, 0x38);
+  TEST_ASSERT(
+      q_38.has_value() &&
+          q_38->to_hgi80() ==
+              "--- RQ --- 18:000730 10:048122 --:------ 3220 005 0080380000",
+      "OpenTherm 0x38 query has parity bit (0080380000)");
+  auto q_39 = OpenThermPayload::encode_query(hgi, otb, 0x39);
+  TEST_ASSERT(
+      q_39.has_value() &&
+          q_39->to_hgi80() ==
+              "--- RQ --- 18:000730 10:048122 --:------ 3220 005 0000390000",
+      "OpenTherm 0x39 query has 0 parity bit (0000390000)");
+
+  // Real 3220 Read-Ack for Data-ID 0x11 (50.0% in f8.8 -> 0x3200)
+  const uint8_t ot_11_ack[] = {0x00, 0x40, 0x11, 0x32, 0x00};
+  auto dec_11 = OpenThermPayload::decode(ot_11_ack, sizeof(ot_11_ack));
+  TEST_ASSERT(dec_11.has_value() &&
+                  std::abs(dec_11->modulation_percent - 50.0f) < 0.01f,
+              "3220 Data-ID 0x11 f8.8 modulation decoded to 50.0%");
+
+  // Bogus 0x47AB flow temp and 0x1980 pressure echoes must be rejected
+  const uint8_t ot_bogus_temp[] = {0x00, 0xC0, 0x19, 0x47, 0xAB};
+  auto dec_bogus_t =
+      OpenThermPayload::decode(ot_bogus_temp, sizeof(ot_bogus_temp));
+  TEST_ASSERT(dec_bogus_t.has_value() && !dec_bogus_t->flow_temp.has_value(),
+              "3220 Data-ID 0x19 bogus 0x47AB ignored");
+
+  const uint8_t ot_bogus_press[] = {0x00, 0xC0, 0x12, 0x19, 0x80};
+  auto dec_bogus_p =
+      OpenThermPayload::decode(ot_bogus_press, sizeof(ot_bogus_press));
+  TEST_ASSERT(dec_bogus_p.has_value() &&
+                  !dec_bogus_p->ch_pressure_bar.has_value(),
+              "3220 Data-ID 0x12 bogus 0x1980 ignored");
+
+  // Unknown-DataId (msg_type = 7 -> 0x70) must not populate telemetry
+  const uint8_t ot_unknown[] = {0x00, 0xF0, 0x19, 0x37, 0x80};
+  auto dec_unk = OpenThermPayload::decode(ot_unknown, sizeof(ot_unknown));
+  TEST_ASSERT(dec_unk.has_value() && !dec_unk->flow_temp.has_value(),
+              "3220 Unknown-DataId ignores temperature value");
+}
+
 int main() {
   std::cout << "========================================\n";
   std::cout << "Running Ramses Opcode Codecs & Edge Cases Unit Tests\n";
@@ -640,6 +804,7 @@ int main() {
   test_air_quality_12a0_edge_cases();
   test_opentherm_and_dhw_codecs();
   test_struct_unpack_helpers();
+  test_polling_query_encoders_and_ot_decode();
 
   std::cout << "\n========================================\n";
   std::cout << "Results: " << tests_passed << "/" << tests_run

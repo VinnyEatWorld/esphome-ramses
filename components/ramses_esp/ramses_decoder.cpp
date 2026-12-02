@@ -57,8 +57,17 @@ TemperaturePayload::decode(const uint8_t *payload, size_t len) {
   return res;
 }
 
-// ----------------------------------------------------------------------
-// Opcode 0x2309: Zone Setpoints
+using TemperatureQueryFmt = binary::Struct<"!B">;
+
+RamsesMessage TemperaturePayload::encode_query(const RamsesAddress &src,
+                                               const RamsesAddress &dst,
+                                               uint8_t zone_index) {
+  return RamsesMessageBuilder::query()
+      .from(src)
+      .to(dst)
+      .opcode(0x30C9)
+      .payload_packed<TemperatureQueryFmt>(zone_index);
+}
 // ramses_rf reference: ramses_rf/payloads/heating.py:SetpointPayload
 // ----------------------------------------------------------------------
 using SetpointFmt = binary::Struct<"!Bh">;
@@ -187,6 +196,12 @@ RamsesMessage SystemModePayload::encode_write(const RamsesAddress &src,
       payload, 8);
 }
 
+RamsesMessage SystemModePayload::encode_query(const RamsesAddress &src,
+                                              const RamsesAddress &dst) {
+  return RamsesMessageBuilder::query().from(src).to(dst).opcode(0x2E04).payload(
+      {0xFF});
+}
+
 using SystemSync1Fmt = binary::Struct<"!B">;
 using SystemSync3Fmt = binary::Struct<"!BH">;
 
@@ -265,7 +280,7 @@ HeatDemandPayload::decode(const uint8_t *payload, size_t len) {
 // (ZoneName22BPayload)
 // ----------------------------------------------------------------------
 using ZoneNameHeaderFmt = binary::Struct<"!BB">;
-using ZoneNameQueryFmt = binary::Struct<"!B">;
+using ZoneNameQueryFmt = binary::Struct<"!BB">;
 
 std::optional<ZoneNamePayload> ZoneNamePayload::decode(const uint8_t *payload,
                                                        size_t len) {
@@ -296,7 +311,7 @@ RamsesMessage ZoneNamePayload::encode_query(const RamsesAddress &src,
       .from(src)
       .to(dst)
       .opcode(0x0004)
-      .payload_packed<ZoneNameQueryFmt>(zone_index);
+      .payload_packed<ZoneNameQueryFmt>(zone_index, static_cast<uint8_t>(0x00));
 }
 
 // ----------------------------------------------------------------------
@@ -363,6 +378,18 @@ std::optional<ZoneRolePayload> ZoneRolePayload::decode(const uint8_t *payload,
     });
   }
   return res;
+}
+
+using ZoneRoleQueryFmt = binary::Struct<"!BB">;
+
+RamsesMessage ZoneRolePayload::encode_query(const RamsesAddress &src,
+                                            const RamsesAddress &dst,
+                                            uint8_t zone_index, uint8_t role) {
+  return RamsesMessageBuilder::query()
+      .from(src)
+      .to(dst)
+      .opcode(0x000C)
+      .payload_packed<ZoneRoleQueryFmt>(zone_index, role);
 }
 
 // ----------------------------------------------------------------------
@@ -877,6 +904,12 @@ FilterInfoPayload::decode(const uint8_t *payload, size_t len) {
   return res;
 }
 
+RamsesMessage FilterInfoPayload::encode_query(const RamsesAddress &src,
+                                              const RamsesAddress &dst) {
+  return RamsesMessageBuilder::query().from(src).to(dst).opcode(0x10D0).payload(
+      {0x00});
+}
+
 // ----------------------------------------------------------------------
 // Opcode 0x1060: Device Battery & State
 // ramses_rf reference: ramses_rf/payloads/helpers.py
@@ -942,18 +975,19 @@ UfhSetpointBoundsPayload::decode(const uint8_t *payload, size_t len) {
 
 // ----------------------------------------------------------------------
 // Opcode 0x3EF0 / 0x3EF1 / 0x3B00: Actuator Modulation & Sync State
-// ramses_rf reference: ramses_rf/payloads/heating.py:ActuatorStatePayload
+// ramses_rf reference: ramses_rf/payloads/heating.py:ActuatorStatePayload &
+//                      ActuatorCyclePayload
 // ----------------------------------------------------------------------
 std::optional<ActuatorStatePayload>
 ActuatorStatePayload::decode(const uint8_t *payload, size_t len,
-                             uint16_t opcode) {
+                             uint16_t opcode, uint8_t src_dev_class) {
   if (payload == nullptr || len < 2)
     return std::nullopt;
 
   ActuatorStatePayload res;
-  res.domain_id = payload[0];
 
   if (opcode == 0x3B00) {
+    res.domain_id = payload[0];
     uint8_t sync_flag = payload[1];
     res.relay_active = (sync_flag > 0);
     res.modulation_level = static_cast<float>(sync_flag) / 200.0f;
@@ -963,15 +997,38 @@ ActuatorStatePayload::decode(const uint8_t *payload, size_t len,
     return res;
   }
 
-  // 3EF0 / 3EF1: [0]=domain, [1]=modulation (0..200), [2]=flags
-  uint8_t raw_mod = payload[1];
-  res.modulation_level = static_cast<float>(raw_mod) / 200.0f;
-  if (res.modulation_level > 1.0f)
-    res.modulation_level = 1.0f;
+  // OTBs (10:) carry RelModLevel in 1% steps (0x00-0x64), whereas BDRs (13:)
+  // and other actuators use the 0-200 demand scale (0x00-0xC8).
+  const float scale = (src_dev_class == 10) ? 100.0f : 200.0f;
+  uint8_t raw_mod = 0;
+
+  if (opcode == 0x3EF1) {
+    // 3EF1 ActuatorCyclePayload: 6B [c_down(2), a_down(2), flag, mod] or
+    // 7B [domain, c_down(2), a_down(2), mod, flag]; short frames are RQ
+    // queries.
+    if (len < 6)
+      return std::nullopt;
+    res.domain_id = (len >= 7) ? payload[0] : 0;
+    raw_mod = payload[5];
+    if (raw_mod == 0xFF)
+      return std::nullopt;
+  } else {
+    // 3EF0 ActuatorStatePayload: [0]=domain, [1]=modulation, [2]=flags
+    res.domain_id = payload[0];
+    raw_mod = payload[1];
+  }
+
+  res.modulation_level = std::min(1.0f, static_cast<float>(raw_mod) / scale);
   res.modulation_percent = res.modulation_level * 100.0f;
   res.relay_active = (raw_mod > 0);
 
   return res;
+}
+
+RamsesMessage ActuatorStatePayload::encode_query(const RamsesAddress &src,
+                                                 const RamsesAddress &dst) {
+  return RamsesMessageBuilder::query().from(src).to(dst).opcode(0x3EF0).payload(
+      {0x00});
 }
 
 // ----------------------------------------------------------------------
@@ -1093,28 +1150,42 @@ std::optional<OpenThermPayload> OpenThermPayload::decode(const uint8_t *payload,
   res.fault_active = (status & 0x01) != 0;
 
   if (len >= 5) {
+    uint8_t ot_msg_type = (payload[1] & 0x70) >> 4;
+    if (ot_msg_type == 6 || ot_msg_type == 7) {
+      // Data-Invalid (6) or Unknown-DataId (7): ignore telemetry fields.
+      return res;
+    }
+
     uint8_t data_id = payload[2];
     uint8_t u8_hi = payload[3];
     uint8_t u8_lo = payload[4];
+    uint16_t raw_u16 = (static_cast<uint16_t>(u8_hi) << 8) | u8_lo;
+    float f88_signed =
+        static_cast<float>(static_cast<int16_t>(raw_u16)) / 256.0f;
+    float f88_unsigned =
+        static_cast<float>(u8_hi) + (static_cast<float>(u8_lo) / 256.0f);
 
-    // Data ID 0x0E: Relative Modulation Level (0..200 -> 0.0..100.0%)
+    // Data ID 0x0E: Maximum relative modulation level (0..200 -> 0.0..100.0%)
     if (data_id == 0x0E) {
       res.modulation_percent = static_cast<float>(u8_hi) / 2.0f;
     }
-    // Data ID 0x19: Boiler Flow Temperature (f8.8 float)
-    else if (data_id == 0x19) {
-      res.flow_temp =
-          static_cast<float>(u8_hi) + (static_cast<float>(u8_lo) / 256.0f);
+    // Data ID 0x11: Relative Modulation Level (f8.8 float, 0.0..100.0%)
+    else if (data_id == 0x11) {
+      res.modulation_percent = f88_unsigned;
     }
-    // Data ID 0x1C: Return Water Temperature (f8.8 float)
-    else if (data_id == 0x1C) {
-      res.return_temp =
-          static_cast<float>(u8_hi) + (static_cast<float>(u8_lo) / 256.0f);
+    // Data ID 0x19: Boiler Flow Temperature (f8.8 signed float, 0x47AB invalid)
+    else if (data_id == 0x19 && raw_u16 != 0x47AB) {
+      res.flow_temp = f88_signed;
     }
-    // Data ID 0x12: CH Water Pressure in Bar (f8.8 float)
-    else if (data_id == 0x12) {
-      res.ch_pressure_bar =
-          static_cast<float>(u8_hi) + (static_cast<float>(u8_lo) / 256.0f);
+    // Data ID 0x1C: Return Water Temperature (f8.8 signed float, 0x47AB
+    // invalid)
+    else if (data_id == 0x1C && raw_u16 != 0x47AB) {
+      res.return_temp = f88_signed;
+    }
+    // Data ID 0x12: CH Water Pressure in Bar (f8.8 float, 0x1980/0x47AB
+    // invalid)
+    else if (data_id == 0x12 && raw_u16 != 0x1980 && raw_u16 != 0x47AB) {
+      res.ch_pressure_bar = f88_unsigned;
     }
     // Fallback: modulation in standard Honeywell OTB status frame
     else if (data_id == 0x00 && u8_hi > 0) {
@@ -1124,6 +1195,39 @@ std::optional<OpenThermPayload> OpenThermPayload::decode(const uint8_t *payload,
     res.modulation_percent = static_cast<float>(payload[3]) / 2.0f;
   }
   return res;
+}
+
+uint8_t OpenThermPayload::compute_parity(uint32_t value) {
+  uint32_t shift = 1;
+  while (value >> shift) {
+    value ^= (value >> shift);
+    shift <<= 1;
+  }
+  return static_cast<uint8_t>(value & 1U);
+}
+
+std::optional<std::array<uint8_t, 5>>
+OpenThermPayload::encode_query_payload(uint8_t data_id) {
+  // Never poll Status (0x00): Read-Data requests carry 0x00 master flags
+  // which cause R8810 bridges to stop the burner (ramses-rf/ramses_rf#1372).
+  if (data_id == 0x00)
+    return std::nullopt;
+  uint8_t header = (compute_parity(data_id) == 1) ? 0x80 : 0x00;
+  return std::array<uint8_t, 5>{0x00, header, data_id, 0x00, 0x00};
+}
+
+std::optional<RamsesMessage>
+OpenThermPayload::encode_query(const RamsesAddress &src,
+                               const RamsesAddress &dst, uint8_t data_id) {
+  auto bytes = encode_query_payload(data_id);
+  if (!bytes.has_value())
+    return std::nullopt;
+  return RamsesMessageBuilder::query()
+      .from(src)
+      .to(dst)
+      .opcode(0x3220)
+      .payload(bytes->data(), bytes->size())
+      .build();
 }
 
 // ----------------------------------------------------------------------
@@ -1161,6 +1265,12 @@ DhwStatePayload::decode_state(const uint8_t *payload, size_t len) {
   res.dhw_enabled = (active_flag != 0xFF);
   res.relay_active = (active_flag == 0x01);
   return res;
+}
+
+RamsesMessage DhwStatePayload::encode_query(const RamsesAddress &src,
+                                            const RamsesAddress &dst) {
+  return RamsesMessageBuilder::query().from(src).to(dst).opcode(0x1F41).payload(
+      {0x00});
 }
 
 RamsesMessage DhwStatePayload::encode_write_setpoint(const RamsesAddress &src,

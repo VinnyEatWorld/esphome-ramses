@@ -14,6 +14,7 @@
 #include "freertos/task.h"
 #include "ramses_frame.h"
 #include "ramses_message.h"
+#include "ramses_poller.h"
 #include <string>
 #include <vector>
 
@@ -56,12 +57,28 @@ public:
     this->last_valid_frame_age_sensor_ = sensor;
   }
 #endif
-
   void cc1101_select() override { this->enable(); }
   void cc1101_deselect() override { this->disable(); }
   void cc1101_transfer(const uint8_t *tx, uint8_t *rx, size_t len) override {
     this->delegate_->transfer(tx, rx, len);
   }
+
+  void set_gateway_address(const std::string &addr) {
+    RamsesAddress parsed = RamsesAddress::from_string(addr);
+    if (parsed.is_valid) {
+      this->gateway_address_ = parsed;
+      this->poller_.set_gateway_address(parsed);
+    }
+  }
+  const RamsesAddress &get_gateway_address() const {
+    return this->gateway_address_;
+  }
+  RamsesPoller &poller() { return this->poller_; }
+  const RamsesPoller &poller() const { return this->poller_; }
+  void register_polled_device(const RamsesAddress &addr,
+                              PollerDeviceType type = PollerDeviceType::AUTO);
+  void register_polled_zone(const RamsesAddress &ctl_addr, uint8_t zone_index,
+                            bool has_sensor = false);
 
   void
   add_on_message_callback(std::function<void(const std::string &)> callback) {
@@ -106,6 +123,8 @@ protected:
 
   CC1101Driver cc1101_;
   RamsesFrameHandler frame_handler_;
+  RamsesPoller poller_;
+  RamsesAddress gateway_address_{DEFAULT_GATEWAY_ADDRESS};
 
   TaskHandle_t radio_task_handle_{nullptr};
   SemaphoreHandle_t radio_mutex_{nullptr};
