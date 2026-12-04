@@ -178,10 +178,35 @@ void RamsesFan::loop() {
       this->last_offer_time_ = now;
       this->pairing_offer_sent_ = true;
       if (this->parent_->send_message(offer)) {
-        ESP_LOGI(TAG, "Queued 1FC9 Pairing Offer from Remote %s; waiting up to "
-                      "%u s for Accept.",
-                 sender.to_string().c_str(),
-                 static_cast<unsigned>(PAIRING_OFFER_RETRY_INTERVAL_MS / 1000));
+        // Orcon binding requires the remote's valid 10E0 identity as well as
+        // its 1FC9 offer. Send it on every retry, matching the captured
+        // Orcon DIS handshake; the fan may reply to either queued packet.
+        if (this->scheme_ == ramses_esp::HvacScheme::ORCON) {
+          const auto all_devices = ramses_esp::RamsesAddress{
+              .dev_class = 63, .id = 0x03FFFE, .is_valid = true};
+          const auto identity =
+              ramses_esp::DeviceInfoPayload::encode_orcon_dis_info(
+                  sender, all_devices);
+          if (!this->parent_->send_message(identity)) {
+            ESP_LOGW(TAG,
+                     "Queued 1FC9 offer from %s but could not queue Orcon "
+                     "10E0 identity; retrying in %u s.",
+                     sender.to_string().c_str(),
+                     static_cast<unsigned>(
+                         PAIRING_OFFER_RETRY_INTERVAL_MS / 1000));
+          } else {
+            ESP_LOGI(TAG,
+                     "Queued Orcon 1FC9 offer and 10E0 identity from Remote "
+                     "%s; waiting up to %u s for Accept.",
+                     sender.to_string().c_str(),
+                     static_cast<unsigned>(PAIRING_OFFER_RETRY_INTERVAL_MS / 1000));
+          }
+        } else {
+          ESP_LOGI(TAG, "Queued 1FC9 Pairing Offer from Remote %s; waiting up to "
+                        "%u s for Accept.",
+                   sender.to_string().c_str(),
+                   static_cast<unsigned>(PAIRING_OFFER_RETRY_INTERVAL_MS / 1000));
+        }
       } else {
         ESP_LOGW(TAG,
                  "Could not queue 1FC9 Pairing Offer from Remote %s; retrying "
@@ -342,6 +367,12 @@ void RamsesFan::handle_message(const ramses_esp::RamsesMessage &msg) {
         ESP_LOGW(TAG, "Could not queue Orcon DIS 10E0 identity announcement");
       }
     }
+#else
+    // Native tests have no radio gateway attached; keep the simulated binding
+    // state coherent after exercising the received Accept path.
+    if (!this->device_address_from_yaml_.is_valid)
+      this->device_address_ = fan_addr;
+    this->remote_address_ = sender;
 #endif
     this->stop_pairing();
     ESP_LOGI(TAG,
@@ -354,6 +385,7 @@ void RamsesFan::handle_message(const ramses_esp::RamsesMessage &msg) {
   if (this->scheme_ == ramses_esp::HvacScheme::ORCON && opcode == 0x10E0 &&
       msg.type == ramses_esp::RAMSES_MSG_RQ &&
       (msg.fields & RAMSES_F_ADDR1)) {
+#ifdef USE_ESP_IDF
     auto target = ramses_esp::RamsesAddress::from_bytes(msg.addr[1]);
     auto sender = this->get_effective_sender_address();
     if (target == sender && this->parent_ != nullptr) {
@@ -367,6 +399,7 @@ void RamsesFan::handle_message(const ramses_esp::RamsesMessage &msg) {
       }
       return;
     }
+#endif
   }
 
   // 22F1 commands are sent by the *remote* to the fan unit, so we accept them

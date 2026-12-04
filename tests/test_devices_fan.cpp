@@ -211,6 +211,22 @@ void test_binding_codec() {
   TEST_ASSERT(encoded_offer.payload[12] == 0x67,
               "10E0 tuple OEM code is 0x67 (Orcon)");
 
+  // Orcon's binding offer must be accompanied by the known DIS identity
+  // packet; the MVS uses this 10E0 signature to identify the virtual remote.
+  const RamsesAddress all_devices = RamsesAddress::from_string("63:262142");
+  const RamsesMessage orcon_identity =
+      DeviceInfoPayload::encode_orcon_dis_info(remote, all_devices);
+  TEST_ASSERT(orcon_identity.type == RAMSES_MSG_I,
+              "Orcon DIS identity is an I message");
+  TEST_ASSERT(orcon_identity.n_payload == 38,
+              "Orcon DIS identity has the captured 38-byte payload");
+  TEST_ASSERT(orcon_identity.opcode[0] == 0x10 &&
+                  orcon_identity.opcode[1] == 0xE0,
+              "Orcon DIS identity uses opcode 10E0");
+  TEST_ASSERT(orcon_identity.payload[6] == 0x01 &&
+                  orcon_identity.payload[7] == 0x67,
+              "Orcon DIS identity carries OEM code 0x67");
+
   // Test encode_offer for Hopper scheme (OEM 0x6A)
   RamsesMessage hopper_offer =
       BindingPayload::encode_offer(remote, HvacScheme::HOPPER);
