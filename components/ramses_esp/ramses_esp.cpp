@@ -13,6 +13,9 @@
 
 static const char *const TAG = "ramses_esp";
 static constexpr char RAMSES_ESP_COMPONENT_VERSION[] = "0.2.0";
+static constexpr uint8_t RAMSES_MARCSTATE_MASK = 0x1F;
+static constexpr uint8_t RAMSES_MARCSTATE_IDLE = 0x01;
+static constexpr uint8_t RAMSES_MARCSTATE_RX = 0x0D;
 
 namespace esphome {
 namespace ramses_esp {
