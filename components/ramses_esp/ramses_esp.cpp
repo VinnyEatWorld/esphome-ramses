@@ -382,11 +382,13 @@ void RamsesESPComponent::process_tx_queue() {
     return;
   }
 
-  // Use the upstream primed-FIFO strategy and bounded refill blocks. The
-  // status nibble saturates at 15 free bytes, so a 12-byte write remains safe
-  // even when the reported value is saturated and reduces SPI turnaround cost.
+  // Prime the FIFO, then refill in small bounded blocks while GDO0 indicates
+  // low FIFO. This follows the upstream threshold-driven pattern: keep the
+  // refill loop tight and leave a few free bytes rather than yielding or
+  // logging on every SPI burst.
   constexpr size_t TX_FIFO_PRELOAD_SIZE = 64;
-  constexpr size_t TX_FIFO_REFILL_CHUNK_SIZE = 12;
+  constexpr size_t TX_FIFO_REFILL_CHUNK_SIZE = 4;
+  constexpr uint8_t TX_FIFO_FREE_GUARD = 4;
   const size_t preload = std::min(tx_stream.size(), TX_FIFO_PRELOAD_SIZE);
   if (!this->cc1101_.write_fifo_burst(tx_stream.data(), preload)) {
     ESP_LOGE(TAG, "Failed to preload CC1101 TX FIFO");
@@ -430,6 +432,14 @@ void RamsesESPComponent::process_tx_queue() {
   bool tx_fifo_write_failed = false;
   bool tx_complete = false;
   uint8_t last_status = 0;
+  uint32_t refill_blocks = 0;
+  struct RefillDiagnostic {
+    uint8_t bytes;
+    uint8_t submitted;
+    int8_t gdo0;
+    uint8_t status;
+  };
+  RefillDiagnostic refill_diagnostics[64]{};
 
   while (millis() - tx_start_ms < tx_timeout_ms) {
     const uint8_t status = this->cc1101_.strobe(CC_SNOP);
@@ -451,21 +461,27 @@ void RamsesESPComponent::process_tx_queue() {
 
     const int gdo0_level = gpio_get_level(this->gdo0_pin_);
     const uint8_t reported_free = status & CC_FIFO_MASK;
-    if (sent < tx_stream.size() && gdo0_level == 0 && reported_free != 0) {
-      // GDO0 stays low below the 17-byte threshold, so this level-based refill
-      // does not depend on observing a short edge.
+    if (sent < tx_stream.size() && gdo0_level == 0 &&
+        reported_free > TX_FIFO_FREE_GUARD) {
+      // The status nibble saturates at 15 free bytes. Four-byte writes are
+      // therefore safe even when the reported space is saturated, and the
+      // guard keeps a small margin when the exact free count is visible.
       const size_t chunk = std::min(
-          {TX_FIFO_REFILL_CHUNK_SIZE, static_cast<size_t>(reported_free),
+          {TX_FIFO_REFILL_CHUNK_SIZE,
+           static_cast<size_t>(reported_free - TX_FIFO_FREE_GUARD),
            tx_stream.size() - sent});
       if (!this->cc1101_.write_fifo_burst(tx_stream.data() + sent, chunk)) {
         tx_fifo_write_failed = true;
         break;
       }
       sent += chunk;
-      ESP_LOGD(TAG,
-               "CC1101 TX refill bytes=%u submitted=%u/%u GDO0=%d status=0x%02X",
-               static_cast<unsigned>(chunk), static_cast<unsigned>(sent),
-               static_cast<unsigned>(tx_stream.size()), gdo0_level, status);
+      if (refill_blocks < (sizeof(refill_diagnostics) /
+                           sizeof(refill_diagnostics[0]))) {
+        refill_diagnostics[refill_blocks] = {
+            static_cast<uint8_t>(chunk), static_cast<uint8_t>(sent),
+            static_cast<int8_t>(gdo0_level), status};
+      }
+      refill_blocks++;
     } else {
       vTaskDelay(pdMS_TO_TICKS(1));
     }
@@ -473,9 +489,10 @@ void RamsesESPComponent::process_tx_queue() {
 
   if (!tx_complete) {
     ESP_LOGE(TAG,
-             "CC1101 TX stalled/incomplete: submitted=%u/%u GDO0=%d status=0x%02X status_state=0x%02X%s%s",
+             "CC1101 TX stalled/incomplete: submitted=%u/%u refills=%u GDO0=%d status=0x%02X status_state=0x%02X%s%s",
              static_cast<unsigned>(sent),
              static_cast<unsigned>(tx_stream.size()),
+             static_cast<unsigned>(refill_blocks),
              gpio_get_level(this->gdo0_pin_), last_status, CC_STATE(last_status),
              tx_fifo_underflow ? " (TX FIFO underflow)" : "",
              tx_fifo_write_failed ? " (SPI FIFO write failed)" : "");
@@ -490,16 +507,18 @@ void RamsesESPComponent::process_tx_queue() {
        final_state == RAMSES_MARCSTATE_RX) &&
       remaining == 0 && !tx_fifo_underflow) {
     ESP_LOGI(TAG,
-             "CC1101 TX packet controller completed: frame_octets=%u FIFO_bytes=%u submitted=%u TXBYTES=%u MARCSTATE=0x%02X underflow=0",
+             "CC1101 TX packet controller completed: frame_octets=%u FIFO_bytes=%u submitted=%u refills=%u TXBYTES=%u MARCSTATE=0x%02X underflow=0",
              static_cast<unsigned>(frame_octets.size()),
              static_cast<unsigned>(tx_stream.size()),
-             static_cast<unsigned>(sent), remaining, final_state);
+             static_cast<unsigned>(sent),
+             static_cast<unsigned>(refill_blocks), remaining, final_state);
   } else {
     ESP_LOGE(TAG,
-             "CC1101 TX not confirmed: frame_octets=%u FIFO_bytes=%u submitted=%u TXBYTES=%u MARCSTATE=0x%02X underflow=%u",
+             "CC1101 TX not confirmed: frame_octets=%u FIFO_bytes=%u submitted=%u refills=%u TXBYTES=%u MARCSTATE=0x%02X underflow=%u",
              static_cast<unsigned>(frame_octets.size()),
              static_cast<unsigned>(tx_stream.size()),
-             static_cast<unsigned>(sent), remaining, final_state,
+             static_cast<unsigned>(sent),
+             static_cast<unsigned>(refill_blocks), remaining, final_state,
              tx_fifo_underflow || (final_txbytes & 0x80) != 0);
     if (!this->cc1101_.recover_tx_fifo())
       ESP_LOGE(TAG, "CC1101 TX FIFO recovery failed");
@@ -511,6 +530,19 @@ void RamsesESPComponent::process_tx_queue() {
   }
   this->frame_handler_.rx_enable();
   xSemaphoreGive(this->radio_mutex_);
+
+  // Emit per-refill details only after the RF-critical TX loop has ended, so
+  // serial logging cannot starve the CC1101 FIFO during transmission.
+  const size_t diagnostics_to_log = std::min<size_t>(
+      refill_blocks, sizeof(refill_diagnostics) / sizeof(refill_diagnostics[0]));
+  for (size_t i = 0; i < diagnostics_to_log; i++) {
+    const auto &refill = refill_diagnostics[i];
+    ESP_LOGD(TAG,
+             "CC1101 TX refill[%u] bytes=%u submitted=%u/%u GDO0=%d status=0x%02X",
+             static_cast<unsigned>(i), refill.bytes, refill.submitted,
+             static_cast<unsigned>(tx_stream.size()), refill.gdo0,
+             refill.status);
+  }
 }
 
 void RamsesESPComponent::dump_config() {

@@ -2,6 +2,7 @@
 #include "esp_rom_sys.h"
 #include "esphome/core/hal.h"
 #include "esphome/core/log.h"
+#include <array>
 #include <cmath>
 #include <cstring>
 
@@ -170,11 +171,15 @@ bool CC1101Driver::write_fifo_burst(const uint8_t *data, size_t len) {
              static_cast<unsigned>(len));
     return false;
   }
-  std::vector<uint8_t> buf(len + 1);
-  buf[0] = CC_FIFO | CC_BURST;
-  memcpy(buf.data() + 1, data, len);
-  std::vector<uint8_t> rx(buf.size(), 0);
-  return this->spi_write_bytes(rx.data(), buf.data(), buf.size());
+
+  // Avoid heap allocation in the time-critical FIFO refill path. The CC1101
+  // FIFO is 64 bytes, so fixed stack buffers cover the command plus a full
+  // burst while keeping each SPI transfer contiguous.
+  std::array<uint8_t, 65> tx{};
+  std::array<uint8_t, 65> rx{};
+  tx[0] = CC_FIFO | CC_BURST;
+  memcpy(tx.data() + 1, data, len);
+  return this->spi_write_bytes(rx.data(), tx.data(), len + 1);
 }
 
 bool CC1101Driver::enter_idle_mode() {
